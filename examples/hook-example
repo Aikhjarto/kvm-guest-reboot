@@ -1,0 +1,39 @@
+#!/bin/sh
+# Example hook for kvm-guest-reboot: copy to /etc/kvm-guest-reboot/hooks.d/<vm>
+# (executable) and adapt the checks to the services of that guest.
+#
+#   $1 = stage:  check | pre | post
+#   $2 = action: reboot | restart
+#   $3... = the services to restart (action restart)
+#
+# check: exit 0 = safe now, exit 75 = busy (asked again later), other = refuse
+#        (the guest is skipped in this run). Print one line why.
+# pre/post: called right before/after the reboot or restart; exit 0.
+#        Unknown stages must exit 0 (future versions may add stages).
+#
+# $KVM_GUEST_REBOOT_EXEC runs a command in the VM through the QEMU guest agent
+# (exit code, stdout and stderr pass through; -i passes stdin):
+#   $KVM_GUEST_REBOOT_EXEC "$KVM_GUEST_REBOOT_VM" -- <command> [args]
+#   ... | $KVM_GUEST_REBOOT_EXEC -i "$KVM_GUEST_REBOOT_VM" -- python3 -
+# Also set: KVM_GUEST_REBOOT_VM, _STAGE, _ACTION, _SERVICES, _REASONS, _CHECK_ONLY
+
+[ "$1" = check ] || exit 0
+
+g() { $KVM_GUEST_REBOOT_EXEC "$KVM_GUEST_REBOOT_VM" -- /bin/sh -c "$1"; }
+
+# somebody logged in interactively?
+users=$(g "loginctl list-sessions --no-legend | awk '\$6==\"user\" {print \$3}' | sort -u | tr '\n' ' '")
+if [ -n "$users" ]; then
+    echo "logged in: $users"
+    exit 75
+fi
+
+# open connections to the web server?
+n=$(g "ss -Htn state established '( sport = :443 or sport = :80 )' | wc -l")
+if [ "${n:-0}" -gt 0 ]; then
+    echo "$n open HTTP connection(s)"
+    exit 75
+fi
+
+echo "idle"
+exit 0

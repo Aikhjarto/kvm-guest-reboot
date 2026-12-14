@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily check whether KVM guests need a reboot or service restarts
+
+[Timer]
+# Adjust with: systemctl edit kvm-guest-reboot.timer
+OnCalendar=*-*-* 06:00
+RandomizedDelaySec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

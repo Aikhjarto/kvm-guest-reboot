@@ -1,0 +1,202 @@
+# kvm-guest-reboot
+
+Reboots the running VMs of a KVM host when an installed update requires it,
+or restarts only the affected services when that is enough, through the QEMU
+guest agent. No SSH access or password is needed in the VMs.
+
+It is the companion of
+[kvm-guest-update](https://github.com/Aikhjarto/kvm-guest-update), which
+installs the updates and never reboots: kvm-guest-update reports
+`REBOOT REQUIRED`, kvm-guest-reboot acts on it, but only when nobody is using
+the VM.
+
+- **Reboot** if `/run/reboot-required` exists (Debian, Ubuntu),
+  `zypper needs-rebooting` says so (openSUSE, SLES), `needs-restarting -r`
+  says so (RHEL, Fedora), `needrestart` reports a newer kernel, or the
+  modules of the running kernel were removed.
+- **Restart only the services** that still use deleted program files or
+  libraries (replaced by an update). With `needrestart`, `zypper ps` or
+  `needs-restarting -s` in the VM their list is used; otherwise the VM's
+  `/proc/*/maps` is scanned and the processes are mapped to their systemd
+  services through their cgroups. When `systemd` itself (PID 1) uses deleted
+  files: `systemctl daemon-reexec`.
+- A reboot wins over restarts. A service that cannot be restarted on a
+  running system (`REBOOT_INSTEAD`, default `dbus`) means a reboot; consoles
+  and user managers (`NEVER_RESTART`) are never restarted.
+
+Before acting, the VM's **hook on the KVM host** is asked whether it is safe
+now (see [Hooks](#hooks)): no CI job running, no backup running or due, no
+network boot in progress, nobody logged in or using the web interface, ...
+A busy VM is asked again every 10 minutes for up to 2 hours; a VM without a
+hook is not touched. A VM in which kvm-guest-update, apt-get, dpkg, zypper,
+rpm or unattended-upgrade is running counts as busy without asking its hook.
+
+A reboot is a `virsh shutdown` and `virsh start` (`REBOOT_MODE=cold`): a new
+QEMU process, so pending changes of the domain definition (machine type,
+memory, devices) take effect too. `REBOOT_MODE=warm` uses `virsh reboot`. A VM
+that does not shut down within 5 minutes is left running and reported; one
+that was shut down is always started again, also when the script is
+interrupted. After the start, kvm-guest-reboot waits for the guest agent and
+for `systemctl is-system-running --wait`, and checks the VM again: if it
+still needs the same, the VM is reported as failed.
+
+VMs are handled one after the other. Failures and VMs without a hook are
+logged with priority `err`, so that a log monitor can report them right away.
+
+## Requirements
+
+On the KVM host:
+
+- Python 3.6 or newer (standard library only), `virsh` (libvirt)
+- run as root (libvirt connection `qemu:///system`)
+
+In each VM:
+
+- `qemu-guest-agent` running, with the virtio-serial channel
+  `org.qemu.guest_agent.0` in the libvirt domain. It must allow `guest-ping`,
+  `guest-get-osinfo`, `guest-exec` and `guest-exec-status`. The Debian and
+  openSUSE packages allow these by default, unless a block list is set in the
+  agent's configuration.
+- systemd, and a POSIX `/bin/sh` with `sed`, `grep`, `sort`, `readlink`,
+  `pgrep` (the detection script `guest-detect.sh` is sent through the guest
+  agent; nothing is installed in the VM)
+
+## Installation
+
+The packages for openSUSE and Debian are in the OBS project
+[home:Aikhjarto](https://build.opensuse.org/project/show/home:Aikhjarto).
+From the sources:
+
+```sh
+make install          # /usr/sbin, /usr/lib/kvm-guest-reboot, systemd units,
+                      # bash completion, /etc/kvm-guest-reboot.conf
+```
+
+Then write a hook for each VM (see [Hooks](#hooks)), look what would happen,
+and enable the daily timer (06:00; change it with
+`systemctl edit kvm-guest-reboot.timer`):
+
+```sh
+kvm-guest-reboot -l
+kvm-guest-reboot -n
+systemctl enable --now kvm-guest-reboot.timer
+```
+
+## Usage
+
+```
+kvm-guest-reboot [-n | -f] [-w] [-o OS[,OS...]] [-c FILE] [VM ...]
+kvm-guest-reboot -l [-c FILE] [VM ...]
+kvm-guest-reboot -x [-i] [-t SECONDS] VM -- COMMAND [ARG ...]
+```
+
+| Option | Action |
+|---|---|
+| `-n` | Check only: detect and ask the hooks (`check`). No reboot, no restart, no `pre`/`post` hooks, no `err` message. |
+| `-f` | Force: do not ask the hooks, and run no `pre`/`post` hooks. Not together with `-n`. |
+| `-w` | Do not wait for busy VMs: no retries. |
+| `-o OS` | Only VMs with these operating systems, as reported by the guest agent (`ID` from os-release). Several separated by commas, or `-o` given more than once. |
+| `-l` | List the running VMs, their operating systems, their hooks and what they need (no hooks are run), then exit. |
+| `-x VM -- COMMAND` | Run COMMAND in the VM through the guest agent, for hooks: exit code, stdout and stderr are passed through. `-i` passes stdin to the command, `-t` sets the timeout (120 s). |
+| `-c FILE` | Configuration file, default `/etc/kvm-guest-reboot.conf`. |
+| `VM ...` | Only these VMs, by their name in `virsh list`. Default: `VMS` from the configuration, else every running VM, without `EXCLUDE`. |
+
+The summary shows for each VM one of: `nothing to do`,
+`rebooted (<reasons>)`, `restarted N service(s): ...`, with `-n`
+`would reboot (...)` or `would restart ...`, `BUSY: <why>, left for the next
+run`, `REFUSED by the hook: <why>`, `SKIPPED: no hook ...`, or
+`FAILED: <what>`. VMs named on the command line that are not running or have
+no guest agent are listed as skipped; without VM names, VMs without a guest
+agent are listed in one `not handled:` line.
+
+Exit code: 0, also when VMs are busy or refused; 1 if a VM failed (so that a
+failed `kvm-guest-reboot.service` shows up in the monitoring); 2 for a usage
+or configuration error.
+
+## Hooks
+
+Unlike the hooks of kvm-guest-update, which run in the VM around the
+upgrade, the hooks of kvm-guest-reboot run **on the KVM host**: whether a VM
+may be rebooted can depend on other VMs (a backup server that is about to
+back the VM up, for example), and the hook of a VM must still work while the
+VM is shut down.
+
+The hook of a VM is the executable `/etc/kvm-guest-reboot/hooks.d/<vm>`, else
+`/etc/kvm-guest-reboot/hooks.d/default`. It is called as
+
+```
+<hook> check|pre|post reboot|restart [service ...]
+```
+
+| Stage | When | Exit code |
+|---|---|---|
+| `check` | before anything is done, also with `-n` | 0: safe now; 75: busy, ask again later; other: refused, the VM is skipped in this run |
+| `pre` | right before the reboot or restart | other than 0: the VM is skipped |
+| `post` | after the reboot or restart | other than 0: `HOOK FAILED` in the summary |
+
+- One line of output, why the VM is busy or why it is fine, goes into the
+  summary and the log.
+- Hooks must exit 0 for stages they do not handle; later versions may add
+  stages.
+- Environment: `KVM_GUEST_REBOOT_VM`, `KVM_GUEST_REBOOT_STAGE`,
+  `KVM_GUEST_REBOOT_ACTION`, `KVM_GUEST_REBOOT_SERVICES` (restart),
+  `KVM_GUEST_REBOOT_REASONS` (reboot, one per line),
+  `KVM_GUEST_REBOOT_CHECK_ONLY` (1 with `-n`), and `KVM_GUEST_REBOOT_EXEC`,
+  which runs a command in a VM through the guest agent:
+
+```sh
+n=$($KVM_GUEST_REBOOT_EXEC "$KVM_GUEST_REBOOT_VM" -- sh -c \
+    'docker ps -q --filter label=com.gitlab.gitlab-runner.job.id | wc -l')
+[ "$n" -gt 0 ] && { echo "$n CI job(s) running"; exit 75; }
+
+some_check_in_python | $KVM_GUEST_REBOOT_EXEC -i "$KVM_GUEST_REBOOT_VM" -- python3 -
+```
+
+- stdin is `/dev/null`; a hook is killed after `HOOK_TIMEOUT` seconds (120).
+- With `-f` no hook is run.
+
+`examples/hook-example` checks for logins and open HTTP connections.
+
+## Configuration
+
+`/etc/kvm-guest-reboot.conf`, `KEY=VALUE` with shell-like quoting and `#`
+comments; every setting is optional. The installed file lists all settings
+with their defaults: which VMs (`VMS`, `EXCLUDE`), `HOOK_DIR`,
+`MISSING_HOOK` (`skip` or `allow`), `ACTIONS` (e.g. only `restart`),
+`REBOOT_MODE`, `SHUTDOWN_TIMEOUT`, `FORCE_OFF`, `BOOT_TIMEOUT`,
+`RETRY_INTERVAL`, `RETRY_DEADLINE`, `HOOK_TIMEOUT`, `EXEC_TIMEOUT`,
+`REBOOT_INSTEAD`, `NEVER_RESTART`, `RESTART_LAST`.
+
+## Logs
+
+- `/var/log/kvm-guest-reboot/<date>_<time>/<vm>.log` on the host: the
+  detection output, the hooks' answers and the actions of each VM
+- the system log, tag `kvm-guest-reboot`: start, summary, and failed VMs and
+  VMs without a hook with priority `err`
+
+## Together with kvm-guest-update
+
+Run kvm-guest-update first, kvm-guest-reboot afterwards, e.g. with a drop-in
+for `kvm-guest-reboot.service`:
+
+```ini
+# systemctl edit kvm-guest-reboot.service
+[Unit]
+After=kvm-guest-update.service
+```
+
+A VM in which an upgrade is still running is busy for kvm-guest-reboot, so
+the two never get in each other's way.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+tests the decisions, the hooks, the reboot and restart sequence with a fake
+`virsh`, the bash completion, and runs `guest-detect.sh` on the build host.
+
+## License
+
+GPL-2.0-or-later. See [LICENSE](LICENSE).

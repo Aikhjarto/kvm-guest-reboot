@@ -1,0 +1,337 @@
+#!/usr/bin/python3
+# Unit tests for kvm-guest-reboot (no libvirt needed: a fake Virsh object).
+# Run: python3 -m unittest discover -s tests
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(HERE, "..", "kvm-guest-reboot")
+DETECT = os.path.join(HERE, "..", "guest-detect.sh")
+
+loader = importlib.machinery.SourceFileLoader("kgr", SRC)
+spec = importlib.util.spec_from_loader("kgr", loader)
+kgr = importlib.util.module_from_spec(spec)
+loader.exec_module(kgr)
+
+LOG = lambda *a, **k: None  # quiet
+
+
+def detect_text(reboot=False, reasons=(), services=(), reexec=False, upgrading=""):
+    lines = [f"REBOOT={1 if reboot else 0}"]
+    lines += [f"REBOOT_REASON={r}" for r in reasons]
+    lines += [f"SERVICES={' '.join(services)}", "SERVICES_SOURCE=maps",
+              f"SYSTEMD_REEXEC={1 if reexec else 0}", "UNMANAGED=", f"UPGRADING={upgrading}"]
+    return "\n".join(lines) + "\n"
+
+
+class FakeVirsh:
+    """Records actions; the guest's detection output is a list, consumed in order."""
+
+    def __init__(self, outputs, state="running", persistent=True):
+        self.outputs = list(outputs)
+        self.calls = []
+        self._state = state
+        self._persistent = persistent
+
+    def running(self):
+        return ["g1"]
+
+    def osinfo(self, vm):
+        return "debian", "Debian"
+
+    def state(self, dom):
+        return self._state
+
+    def persistent(self, dom):
+        return self._persistent
+
+    def agent_ping(self, dom):
+        return True
+
+    def run(self, *args, **kw):
+        self.calls.append(args)
+        if args[0] == "shutdown":
+            self._state = "shut off"
+        elif args[0] == "start":
+            self._state = "running"
+        return types.SimpleNamespace(stdout="", stderr="", returncode=0)
+
+    def guest_exec(self, dom, argv, stdin=None, timeout=120):
+        self.calls.append(("exec",) + tuple(argv))
+        if argv[:2] == ["/bin/sh", "-s"]:
+            return 0, self.outputs.pop(0), ""
+        if "is-system-running" in " ".join(argv):
+            return 0, "running\n", ""
+        if argv[:2] == ["systemctl", "is-active"]:
+            n = len([a for a in argv[2:] if a != "--"])
+            return 0, "active\n" * n, ""
+        return 0, "", ""
+
+
+def args(**kw):
+    d = {"check_only": False, "force": False, "no_wait": True, "vms": [], "os": []}
+    d.update(kw)
+    return types.SimpleNamespace(**d)
+
+
+class ParseAndPlan(unittest.TestCase):
+    def setUp(self):
+        self.cfg = dict(kgr.DEFAULTS)
+
+    def test_parse(self):
+        d = kgr.parse_detect(detect_text(True, ["/run/reboot-required (libc6)"], ["a.service"], True))
+        self.assertTrue(d["reboot"])
+        self.assertEqual(d["reasons"], ["/run/reboot-required (libc6)"])
+        self.assertEqual(d["services"], ["a.service"])
+        self.assertTrue(d["reexec"])
+
+    def test_nothing(self):
+        self.assertEqual(kgr.plan(kgr.parse_detect(detect_text()), self.cfg), ("none", []))
+
+    def test_reboot_wins(self):
+        d = kgr.parse_detect(detect_text(True, ["x"], ["nginx.service"]))
+        self.assertEqual(kgr.plan(d, self.cfg)[0], "reboot")
+
+    def test_dbus_means_reboot(self):
+        d = kgr.parse_detect(detect_text(False, [], ["dbus.service", "nginx.service"]))
+        action, items = kgr.plan(d, self.cfg)
+        self.assertEqual(action, "reboot")
+        self.assertIn("dbus.service cannot be restarted safely", items)
+
+    def test_restart_filters_and_orders(self):
+        d = kgr.parse_detect(detect_text(False, [], [
+            "qemu-guest-agent.service", "getty@tty1.service", "serial-getty@ttyS0.service",
+            "nginx.service", "cron.service", "user@0.service"]))
+        self.assertEqual(kgr.plan(d, self.cfg),
+                         ("restart", ["cron.service", "nginx.service", "qemu-guest-agent.service"]))
+
+    def test_reexec(self):
+        d = kgr.parse_detect(detect_text(False, [], [], True))
+        self.assertEqual(kgr.plan(d, self.cfg), ("restart", ["systemd-manager"]))
+
+
+class Config(unittest.TestCase):
+    def write(self, text):
+        f = tempfile.NamedTemporaryFile("w", delete=False, suffix=".conf")
+        f.write(text)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def test_values(self):
+        cfg = kgr.read_config(self.write('VMS="a b"  # two\nREBOOT_MODE=warm\n'))
+        self.assertEqual(cfg["VMS"], "a b")
+        self.assertEqual(cfg["REBOOT_MODE"], "warm")
+        self.assertEqual(cfg["HOOK_DIR"], kgr.DEFAULTS["HOOK_DIR"])
+
+    def test_unknown_key(self):
+        with self.assertRaises(kgr.Error):
+            kgr.read_config(self.write("NOPE=1\n"))
+
+    def test_bad_value(self):
+        with self.assertRaises(kgr.Error):
+            kgr.read_config(self.write("REBOOT_MODE=hot\n"))
+        with self.assertRaises(kgr.Error):
+            kgr.read_config(self.write("RETRY_INTERVAL=soon\n"))
+
+    def test_missing_file(self):
+        self.assertEqual(kgr.read_config("/nonexistent/x.conf"), kgr.DEFAULTS)
+
+
+class Handle(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.cfg = dict(kgr.DEFAULTS, HOOK_DIR=self.dir, BOOT_TIMEOUT="5", SHUTDOWN_TIMEOUT="5")
+
+    def hook(self, check_exit, text="ok", name="g1"):
+        p = os.path.join(self.dir, name)
+        log = os.path.join(self.dir, name + ".log")
+        with open(p, "w") as f:
+            f.write(f'#!/bin/sh\necho "$@" >> {log}\n'
+                    f'[ "$1" = check ] || exit 0\necho "{text}"\nexit {check_exit}\n')
+        os.chmod(p, 0o755)
+        return log
+
+    def test_no_hook_skips(self):
+        v = FakeVirsh([detect_text(True, ["r"])])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "", args(), LOG)
+        self.assertEqual(g.status, "skipped")
+        self.assertIn("SKIPPED: no hook", g.result)
+        self.assertFalse([c for c in v.calls if c[0] in ("shutdown", "reboot")])
+
+    def test_busy(self):
+        self.hook(75, "building")
+        v = FakeVirsh([detect_text(True, ["r"])])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "", args(), LOG)
+        self.assertEqual(g.status, "busy")
+        self.assertIn("building", g.result)
+
+    def test_refused(self):
+        self.hook(1, "no")
+        v = FakeVirsh([detect_text(True, ["r"])])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "", args(), LOG)
+        self.assertEqual(g.status, "refused")
+
+    def test_upgrading_is_busy_without_asking_the_hook(self):
+        log = self.hook(0)
+        v = FakeVirsh([detect_text(True, ["r"], upgrading="kvm-guest-update is upgrading")])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "", args(), LOG)
+        self.assertEqual(g.status, "busy")
+        self.assertIn("kvm-guest-update is upgrading", g.result)
+        self.assertFalse(os.path.exists(log))
+
+    def test_shutdown_timeout_leaves_vm_running(self):
+        self.hook(0)
+        v = FakeVirsh([detect_text(True, ["r"])])
+        v.run = lambda *a, **k: (v.calls.append(a), types.SimpleNamespace(stdout="", stderr="", returncode=0))[1]
+        cfg = dict(self.cfg, SHUTDOWN_TIMEOUT="0")
+        g = kgr.VM("g1")
+        with self.assertRaises(kgr.Error):
+            kgr.handle(v, g, cfg, "", args(), LOG)
+        self.assertNotIn(("destroy", "g1"), v.calls)
+        self.assertNotIn(("start", "g1"), v.calls)
+
+    def test_failed_start_is_retried(self):
+        self.hook(0)
+        v = FakeVirsh([detect_text(True, ["r"])])
+        orig = v.run
+        def run(*a, **k):
+            if a[0] == "start" and k.get("check", True):
+                v.calls.append(a)
+                raise kgr.Error("start failed")
+            return orig(*a, **k)
+        v.run = run
+        g = kgr.VM("g1")
+        with self.assertRaises(kgr.Error):
+            kgr.handle(v, g, self.cfg, "", args(), LOG)
+        self.assertEqual(v._state, "running")
+
+    def test_dry_run_changes_nothing(self):
+        self.hook(0)
+        v = FakeVirsh([detect_text(True, ["r"])])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "", args(check_only=True), LOG)
+        self.assertEqual(g.status, "done")
+        self.assertTrue(g.result.startswith("would reboot"), g.result)
+        self.assertFalse([c for c in v.calls if c[0] in ("shutdown", "start", "reboot")])
+
+    def test_cold_reboot(self):
+        log = self.hook(0)
+        v = FakeVirsh([detect_text(True, ["r"]), detect_text()])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "", args(), LOG)
+        self.assertEqual(g.status, "done", g.result)
+        names = [c[0] for c in v.calls]
+        self.assertLess(names.index("shutdown"), names.index("start"))
+        with open(log) as f:
+            self.assertEqual(f.read().split("\n")[:3], ["check reboot", "pre reboot", "post reboot"])
+
+    def test_warm_reboot_for_transient(self):
+        self.hook(0)
+        v = FakeVirsh([detect_text(True, ["r"]), detect_text()], persistent=False)
+        v.agent_ping = lambda d: True
+        orig = kgr.wait_until
+        kgr.wait_until = lambda pred, t, i=2: True
+        self.addCleanup(setattr, kgr, "wait_until", orig)
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "", args(), LOG)
+        self.assertIn(("reboot", "g1"), v.calls)
+
+    def test_restart(self):
+        log = self.hook(0)
+        v = FakeVirsh([detect_text(False, [], ["nginx.service", "qemu-guest-agent.service"]),
+                       detect_text()])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "", args(), LOG)
+        self.assertEqual(g.status, "done", g.result)
+        self.assertIn(("exec", "systemctl", "restart", "--", "nginx.service"), v.calls)
+        self.assertIn(("exec", "systemctl", "restart", "--no-block", "--", "qemu-guest-agent.service"),
+                      v.calls)
+        with open(log) as f:
+            self.assertTrue(f.read().startswith("check restart nginx.service qemu-guest-agent.service"))
+
+    def test_still_needed_after_reboot_fails(self):
+        self.hook(0)
+        v = FakeVirsh([detect_text(True, ["r"]), detect_text(True, ["r"])])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "", args(), LOG)
+        self.assertEqual(g.status, "failed")
+
+    def test_actions_restricted(self):
+        self.hook(0)
+        cfg = dict(self.cfg, ACTIONS="restart")
+        v = FakeVirsh([detect_text(True, ["r"])])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, cfg, "", args(), LOG)
+        self.assertEqual(g.status, "skipped")
+
+
+class Usage(unittest.TestCase):
+    def test_help(self):
+        out = subprocess.run([sys.executable, SRC, "-h"], capture_output=True, text=True).stdout
+        self.assertTrue(out.startswith("Usage: kvm-guest-reboot"), out)
+        self.assertIn("-x [-i]", out)
+
+    def test_bad_combination(self):
+        p = subprocess.run([sys.executable, SRC, "-n", "-f"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+
+
+COMPLETION = os.path.join(HERE, "..", "completions", "kvm-guest-reboot")
+
+
+def complete(words):
+    """COMPREPLY for the command line words (the last one is being completed)."""
+    script = f"""
+source {COMPLETION}
+_kvm_guest_reboot_vms() {{ printf '%s\\n' vm-a vm-b other; }}
+compopt() {{ :; }}
+COMP_WORDS=({' '.join(repr(w) for w in words)})
+COMP_CWORD={len(words) - 1}
+_kvm_guest_reboot
+printf '%s\\n' "${{COMPREPLY[@]}}"
+"""
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout
+    return [l for l in out.splitlines() if l]
+
+
+class Completion(unittest.TestCase):
+    def test_first_options(self):
+        self.assertEqual(sorted(complete(["kvm-guest-reboot", "-"])),
+                         sorted(["-h", "-l", "-n", "-f", "-w", "-o", "-c", "-x"]))
+
+    def test_n_excludes_f(self):
+        self.assertNotIn("-f", complete(["kvm-guest-reboot", "-n", "-"]))
+
+    def test_vms(self):
+        self.assertEqual(complete(["kvm-guest-reboot", "vm"]), ["vm-a", "vm-b"])
+        self.assertEqual(complete(["kvm-guest-reboot", "vm-a", "vm"]), ["vm-b"])
+
+    def test_os_list(self):
+        self.assertEqual(complete(["kvm-guest-reboot", "-o", "debian,opensuse-l"]),
+                         ["debian,opensuse-leap"])
+
+    def test_exec(self):
+        self.assertEqual(complete(["kvm-guest-reboot", "-x", "vm-a", ""]), ["--"])
+        self.assertEqual(complete(["kvm-guest-reboot", "-x", "vm-a", "--", "sys"]), [])
+
+
+class DetectScript(unittest.TestCase):
+    def test_runs_and_reports_all_keys(self):
+        out = subprocess.run(["sh", DETECT], capture_output=True, text=True, timeout=120).stdout
+        keys = {l.split("=", 1)[0] for l in out.splitlines() if "=" in l}
+        self.assertTrue({"REBOOT", "SERVICES", "SERVICES_SOURCE", "SYSTEMD_REEXEC", "UNMANAGED", "UPGRADING"} <= keys, out)
+
+
+if __name__ == "__main__":
+    unittest.main()

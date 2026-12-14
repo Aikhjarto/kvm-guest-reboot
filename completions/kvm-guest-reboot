@@ -1,0 +1,79 @@
+# bash completion for kvm-guest-reboot                       -*- shell-script -*-
+
+# the running VMs; the script runs as root, where virsh connects to
+# qemu:///system by default
+_kvm_guest_reboot_vms()
+{
+    virsh --connect "${LIBVIRT_DEFAULT_URI:-qemu:///system}" list --name 2>/dev/null
+}
+
+_kvm_guest_reboot()
+{
+    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
+    COMPREPLY=()
+
+    case $prev in
+        -c) compopt -o filenames 2>/dev/null
+            mapfile -t COMPREPLY < <(compgen -f -- "$cur"); return ;;
+        -t) return ;;
+        -o) # operating systems as the guest agent reports them; a comma-separated list
+            local done= os
+            [[ $cur == *,* ]] && done=${cur%,*},
+            for os in debian ubuntu opensuse-leap opensuse-tumbleweed sles rhel fedora; do
+                [[ ,$done == *,$os,* ]] && continue
+                [[ $os == "${cur##*,}"* ]] && COMPREPLY+=("$done$os")
+            done
+            compopt -o nospace 2>/dev/null
+            [[ ${#COMPREPLY[@]} -eq 1 ]] && compopt +o nospace 2>/dev/null
+            return ;;
+    esac
+
+    # after -x VM --: the command in the VM, nothing to complete here
+    local i word used=() check= force= list= exec= dashdash=
+    for ((i = 1; i < COMP_CWORD; i++)); do
+        word=${COMP_WORDS[i]}
+        case $word in
+            -h) return ;;
+            --) dashdash=1 ;;
+            -c | -o | -t) ((i++)) ;;
+            -n) check=1 ;;
+            -f) force=1 ;;
+            -l) list=1 ;;
+            -x) exec=1 ;;
+            -*) ;;
+            *) used+=("$word") ;;
+        esac
+    done
+    [[ -n $dashdash ]] && return
+    if [[ -n $exec && ${#used[@]} -ge 1 ]]; then
+        [[ $cur == -* || -z $cur ]] && COMPREPLY=(--)
+        return
+    fi
+
+    if [[ $cur == -* ]]; then
+        [[ ${#used[@]} -eq 0 ]] || return
+        local options=()
+        if [[ $COMP_CWORD -eq 1 ]]; then
+            options=(-h -l -n -f -w -o -c -x)
+        elif [[ -n $exec ]]; then
+            options=(-i -t)
+        elif [[ -n $list ]]; then
+            options=(-c)
+        else
+            [[ -n $force ]] || options+=(-n)
+            [[ -n $check ]] || options+=(-f)
+            options+=(-w -o -c)
+        fi
+        mapfile -t COMPREPLY < <(compgen -W "${options[*]}" -- "$cur")
+        return
+    fi
+
+    local vm vms=()
+    mapfile -t vms < <(_kvm_guest_reboot_vms)
+    for vm in "${vms[@]}"; do
+        [[ -n $vm && $vm == "$cur"* ]] || continue
+        [[ " ${used[*]} " == *" $vm "* ]] && continue
+        COMPREPLY+=("$vm")
+    done
+}
+complete -F _kvm_guest_reboot kvm-guest-reboot

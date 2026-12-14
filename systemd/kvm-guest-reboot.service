@@ -1,0 +1,11 @@
+[Unit]
+Description=Reboot KVM guests or restart their services after updates, when the hooks say it is safe
+Documentation=https://github.com/Aikhjarto/kvm-guest-reboot
+After=libvirtd.service virtqemud.service
+Wants=virtqemud.socket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/kvm-guest-reboot
+# the run may wait for busy guests (RETRY_DEADLINE) plus reboots
+TimeoutStartSec=4h
