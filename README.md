@@ -47,7 +47,7 @@ logged with priority `err`, so that a log monitor can report them right away.
 
 On the KVM host:
 
-- Python 3.6 or newer (standard library only), `virsh` (libvirt)
+- Python 3.7 or newer (standard library only), `virsh` (libvirt)
 - run as root (libvirt connection `qemu:///system`)
 
 In each VM:
