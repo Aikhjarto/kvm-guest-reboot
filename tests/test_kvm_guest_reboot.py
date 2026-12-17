@@ -4,9 +4,11 @@
 import importlib.machinery
 import importlib.util
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -242,10 +244,10 @@ class FailedUnits(unittest.TestCase):
         cfg = dict(self.cfg, SHUTDOWN_TIMEOUT="5", BOOT_TIMEOUT="5")
         v = V([])
         v.failed = [["old.service"]]
-        self.assertIsNone(kgr.do_reboot(v, "g1", cfg, LOG, before={"old.service"}))
+        self.assertIsNone(kgr.wait_booted(v, "g1", cfg, LOG, {"old.service"}))
         v = V([])
         v.failed = [["old.service", "new.service"]]
-        self.assertEqual(kgr.do_reboot(v, "g1", cfg, LOG, before={"old.service"}),
+        self.assertEqual(kgr.wait_booted(v, "g1", cfg, LOG, {"old.service"}),
                          "system degraded, new failed units: new.service")
 
 
@@ -379,17 +381,33 @@ class HostQemu(unittest.TestCase):
         self.assertFalse(det["cold"])
         self.assertEqual(kgr.plan(det, cfg), ("none", []))
 
+    @staticmethod
+    def ready(name, cold):
+        g = kgr.VM(name)
+        g.status, g.action, g.items, g.described = "ready", "reboot", ["r"], "reboot (r)"
+        g.det = {"cold": cold}
+        return g
+
     def test_cold_even_when_warm(self):
-        v = FakeVirsh([])
-        kgr.do_reboot(v, "vm1", dict(kgr.DEFAULTS, REBOOT_MODE="warm", SHUTDOWN_TIMEOUT="5"), LOG, cold=True)
+        v = FakeVirsh([detect_text()])
+        g = self.ready("vm1", cold=True)
+        kgr.reboot_vms(v, [g], dict(kgr.DEFAULTS, REBOOT_MODE="warm", SHUTDOWN_TIMEOUT="5", BOOT_TIMEOUT="5",
+                                         HOST_QEMU="ignore"),
+                       "", kgr.BootOrder())
+        self.assertEqual(g.status, "done", g.result)
         self.assertIn(("shutdown", "vm1"), v.calls)
         self.assertIn(("start", "vm1"), v.calls)
         self.assertNotIn(("reboot", "vm1"), v.calls)
 
     def test_cold_transient_refused(self):
         v = FakeVirsh([], persistent=False)
+        g = self.ready("vm1", cold=True)
         with self.assertRaises(kgr.Error):
-            kgr.do_reboot(v, "vm1", dict(kgr.DEFAULTS), LOG, cold=True)
+            kgr.reboot_mode(v, g, dict(kgr.DEFAULTS))
+        kgr.reboot_vms(v, [g], dict(kgr.DEFAULTS), "", kgr.BootOrder())
+        self.assertEqual(g.status, "failed")
+        self.assertIn("transient VM", g.result)
+        self.assertFalse([c for c in v.calls if c[0] in ("shutdown", "start", "reboot")])
 
 
 def domain_xml(memory=4194304, memfd=False, cpu="<cpu mode='host-passthrough'/>", disks=("vda",), live=False):
@@ -619,14 +637,15 @@ class Handle(unittest.TestCase):
         v.run = lambda *a, **k: (v.calls.append(a), types.SimpleNamespace(stdout="", stderr="", returncode=0))[1]
         cfg = dict(self.cfg, SHUTDOWN_TIMEOUT="0")
         g = kgr.VM("g1")
-        with self.assertRaises(kgr.Error):
-            kgr.handle(v, g, cfg, "", args(), LOG)
+        kgr.handle(v, g, cfg, "", args(), LOG)
+        self.assertEqual(g.status, "failed")
+        self.assertIn("left running", g.result)
         self.assertNotIn(("destroy", "g1"), v.calls)
         self.assertNotIn(("start", "g1"), v.calls)
 
     def test_failed_start_is_retried(self):
         self.hook(0)
-        v = FakeVirsh([detect_text(True, ["r"])])
+        v = FakeVirsh([detect_text(True, ["r"]), detect_text()])
         orig = v.run
         def run(*a, **k):
             if a[0] == "start" and k.get("check", True):
@@ -635,9 +654,10 @@ class Handle(unittest.TestCase):
             return orig(*a, **k)
         v.run = run
         g = kgr.VM("g1")
-        with self.assertRaises(kgr.Error):
-            kgr.handle(v, g, self.cfg, "", args(), LOG)
+        kgr.handle(v, g, self.cfg, "", args(), LOG)
         self.assertEqual(v._state, "running")
+        self.assertEqual(g.status, "done", g.result)
+        self.assertEqual([c for c in v.calls if c[0] == "start"], [("start", "g1"), ("start", "g1", )])
 
     def test_dry_run_changes_nothing(self):
         self.hook(0)
@@ -757,6 +777,297 @@ class DetectScript(unittest.TestCase):
                          "UNMANAGED", "UPGRADING"} <= keys, out)
         checks = [l.split("=", 1)[1].split() for l in out.splitlines() if l.startswith("REBOOT_CHECKS=")][0]
         self.assertIn("modules", checks)
+
+
+BOOT_ORDER = """[settings]
+max_parallel_shutdowns = 2
+shutdown_retry_interval = 1
+shutdown_last = log
+min_wait = 0
+[start_order]
+log  = 0.05
+dns  = 0.05   # comment
+web  =
+"""
+
+
+class BootOrderTests(unittest.TestCase):
+    def order(self, text=BOOT_ORDER):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "vm-boot-order-2.conf")
+        with open(p, "w") as f:
+            f.write(text)
+        return kgr.BootOrder(p)
+
+    def test_read(self):
+        o = self.order()
+        self.assertEqual(o.start, [("log", 0.05), ("dns", 0.05), ("web", 0.0)])
+        self.assertEqual(o.stop, ["web", "dns", "log"])
+        self.assertEqual(o.last, ["log"])
+        self.assertEqual(o.max_parallel_shutdowns, 2)
+        self.assertEqual(o.shutdown_retry_interval, 1.0)
+
+    def test_sorting(self):
+        o = self.order()
+        # VMs not in the start order: started last, shut down first
+        self.assertEqual(o.start_sorted(["x", "web", "log"]), ["log", "web", "x"])
+        self.assertEqual(o.stop_sorted(["log", "x", "dns", "web"]), (["x", "web", "dns"], ["log"]))
+        self.assertEqual(o.wait_after("dns"), 0.05)
+        self.assertEqual(o.wait_after("x"), 0.0)
+
+    def test_stop_order_section(self):
+        o = self.order(BOOT_ORDER + "[stop_order]\ndns\nweb\n")
+        self.assertEqual(o.stop, ["dns", "web"])
+
+    def test_missing_file_and_errors(self):
+        o = kgr.BootOrder("/nonexistent/vm-boot-order-2.conf")
+        self.assertEqual((o.start, o.stop, o.last, o.max_parallel_shutdowns), ([], [], [], 5))
+        self.assertEqual(o.stop_sorted(["b", "a"]), (["b", "a"], []))
+        with self.assertRaises(kgr.Error):
+            self.order("[settings]\nmax_parallel_shutdowns = 0\n")
+        with self.assertRaises(kgr.Error):
+            self.order("[settings]\nmin_wait = x\n")
+
+
+class MultiVirsh(FakeVirsh):
+    """Several VMs; a shutdown takes a moment; records how many were shutting down at once."""
+
+    def __init__(self, names, outputs_per_vm=1):
+        super().__init__([])
+        self.states = {n: "running" for n in names}
+        self.outs = {n: [detect_text()] * outputs_per_vm for n in names}
+        self.lock = threading.Lock()
+        self.stopping = set()
+        self.most = 0
+        self.off_when_requested = {}
+
+    def state(self, dom):
+        return self.states[dom]
+
+    def run(self, *a, **k):
+        with self.lock:
+            self.calls.append(a)
+            vm = a[1] if len(a) > 1 else None
+            if a[0] == "shutdown" and vm not in self.stopping and self.states[vm] == "running":
+                self.off_when_requested[vm] = sorted(n for n, st in self.states.items() if st == "shut off")
+                self.stopping.add(vm)
+                self.most = max(self.most, len(self.stopping))
+                threading.Timer(0.3, self._off, (vm,)).start()
+            elif a[0] == "start":
+                self.states[vm] = "running"
+        return types.SimpleNamespace(stdout="", stderr="", returncode=0)
+
+    def _off(self, vm):
+        with self.lock:
+            self.states[vm] = "shut off"
+            self.stopping.discard(vm)
+
+    def guest_exec(self, dom, argv, stdin=None, timeout=120):
+        if argv[:2] == ["/bin/sh", "-s"]:
+            return 0, self.outs[dom].pop(0), ""
+        return super().guest_exec(dom, argv, stdin, timeout)
+
+
+class RebootBatch(unittest.TestCase):
+    def setUp(self):
+        for st in (kgr.Run.stopped, kgr.Run.requested, kgr.Run.left_running, kgr.Run.starting):
+            st.clear()
+    def test_order_parallel_and_last(self):
+        names = ["web", "x", "dns", "log", "y"]
+        v = MultiVirsh(names)
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "o.conf")
+        with open(p, "w") as f:
+            f.write(BOOT_ORDER)
+        order = kgr.BootOrder(p)
+        gs = []
+        for n in names:
+            g = kgr.VM(n)
+            g.status, g.action, g.items, g.described, g.det = "ready", "reboot", ["r"], "reboot (r)", {"cold": True}
+            gs.append(g)
+        cfg = dict(kgr.DEFAULTS, SHUTDOWN_TIMEOUT="20", BOOT_TIMEOUT="5", HOST_QEMU="ignore",
+                   PENDING_CONFIG="ignore", HOST_FIRMWARE="ignore")
+        kgr.reboot_vms(v, gs, cfg, "", order)
+        self.assertEqual([g.status for g in gs], ["done"] * 5, [g.result for g in gs])
+        shutdowns = [c[1] for c in v.calls if c[0] == "shutdown"]
+        starts = [c[1] for c in v.calls if c[0] == "start"]
+        # unknown VMs first, then the stop order; shutdown_last after all others are off
+        self.assertEqual(shutdowns[:2], ["x", "y"])
+        self.assertEqual(shutdowns[-1], "log")
+        self.assertEqual(v.off_when_requested["log"], ["dns", "web", "x", "y"])
+        self.assertEqual(v.most, 2)
+        # start order, unknown VMs last
+        self.assertEqual(starts, ["log", "dns", "web", "x", "y"])
+        self.assertFalse(kgr.Run.stopped or kgr.Run.requested or kgr.Run.left_running)
+
+    def test_vm_left_running_is_not_started(self):
+        v = MultiVirsh(["a", "b"])
+        orig = v.run
+        v.run = lambda *a, **k: (v.calls.append(a), None)[1] if a[:2] == ("shutdown", "a") else orig(*a, **k)
+        gs = []
+        for n in ("a", "b"):
+            g = kgr.VM(n)
+            g.status, g.action, g.items, g.described, g.det = "ready", "reboot", ["r"], "reboot (r)", {"cold": True}
+            gs.append(g)
+        cfg = dict(kgr.DEFAULTS, SHUTDOWN_TIMEOUT="1", BOOT_TIMEOUT="5", HOST_QEMU="ignore",
+                   PENDING_CONFIG="ignore", HOST_FIRMWARE="ignore")
+        kgr.reboot_vms(v, gs, cfg, "", kgr.BootOrder())
+        self.assertEqual(gs[0].status, "failed")
+        self.assertIn("left running", gs[0].result)
+        self.assertEqual(gs[1].status, "done", gs[1].result)
+        self.assertNotIn(("start", "a"), v.calls)
+
+    def test_wait_after_start_without_disk(self):
+        o = kgr.BootOrder()
+        t = time.monotonic()
+        kgr.wait_after_start(o, 0.3, LOG)
+        self.assertGreaterEqual(time.monotonic() - t, 0.29)
+
+
+class FailurePaths(unittest.TestCase):
+    def setUp(self):
+        for st in (kgr.Run.stopped, kgr.Run.requested, kgr.Run.left_running, kgr.Run.starting):
+            st.clear()
+        kgr.Run.interrupted = False
+    CFG = dict(kgr.DEFAULTS, BOOT_TIMEOUT="5", HOST_QEMU="ignore", PENDING_CONFIG="ignore", HOST_FIRMWARE="ignore")
+
+    @staticmethod
+    def gs(*names):
+        out = []
+        for n in names:
+            g = kgr.VM(n)
+            g.status, g.action, g.items, g.described, g.det = "ready", "reboot", ["r"], "reboot (r)", {"cold": True}
+            out.append(g)
+        return out
+
+    @staticmethod
+    def order(text):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "o.conf")
+        with open(p, "w") as f:
+            f.write(text)
+        return kgr.BootOrder(p)
+
+    def test_late_poweroff_after_timeout_is_started(self):
+        v = MultiVirsh(["a", "b", "c"])
+        orig = v.run
+        def run(*a, **k):
+            if a[:2] == ("shutdown", "a"):     # goes off only after SHUTDOWN_TIMEOUT
+                v.calls.append(a)
+                if "a" not in v.stopping:
+                    v.stopping.add("a")
+                    threading.Timer(2.5, v._off, ("a",)).start()
+                return types.SimpleNamespace(stdout="", stderr="", returncode=0)
+            return orig(*a, **k)
+        v.run = run
+        gs = self.gs("a", "b", "c")
+        order = self.order("[settings]\nmin_wait = 0\n[start_order]\nb = 1.5\nc = 0\n")
+        kgr.reboot_vms(v, gs, dict(self.CFG, SHUTDOWN_TIMEOUT="1"), "", order)
+        self.assertEqual(gs[0].status, "failed")
+        self.assertIn("left running", gs[0].result)
+        self.assertIn("went off later and was started again", gs[0].result)
+        self.assertEqual(v.states["a"], "running")
+        self.assertEqual([g.status for g in gs[1:]], ["done", "done"], [g.result for g in gs])
+        self.assertFalse(kgr.Run.stopped or kgr.Run.requested or kgr.Run.left_running)
+
+    def late_virsh(self, names, delay):
+        v = MultiVirsh(names)
+        orig = v.run
+        def run(*a, **k):
+            if a[:2] == ("shutdown", "a"):     # goes off only after SHUTDOWN_TIMEOUT
+                v.calls.append(a)
+                if "a" not in v.stopping:
+                    v.stopping.add("a")
+                    threading.Timer(delay, v._off, ("a",)).start()
+                return types.SimpleNamespace(stdout="", stderr="", returncode=0)
+            return orig(*a, **k)
+        v.run = run
+        return v
+
+    def test_only_vm_goes_off_late_is_started(self):
+        v = self.late_virsh(["a"], 3)       # after the (empty) start phase
+        gs = self.gs("a")
+        kgr.reboot_vms(v, gs, dict(self.CFG, SHUTDOWN_TIMEOUT="2"), "", kgr.BootOrder())
+        self.assertEqual(v.states["a"], "running")
+        self.assertIn(("start", "a"), v.calls)
+        self.assertIn("went off later and was started again", gs[0].result)
+        self.assertFalse(kgr.Run.stopped or kgr.Run.requested or kgr.Run.left_running)
+
+    def test_queued_shutdown_not_sent_after_interrupt(self):
+        v = MultiVirsh(["a"])
+        kgr.Run.interrupted = True
+        try:
+            problem = kgr.stop_vm(v, self.gs("a")[0], dict(self.CFG, SHUTDOWN_TIMEOUT="5"), kgr.BootOrder())
+        finally:
+            kgr.Run.interrupted = False
+        self.assertIn("interrupted", problem)
+        self.assertNotIn(("shutdown", "a"), v.calls)
+        self.assertFalse(kgr.Run.stopped)
+
+    def test_shutdown_last_skipped_when_another_vm_stays_up(self):
+        v = MultiVirsh(["a", "log"])
+        orig = v.run
+        v.run = lambda *a, **k: (v.calls.append(a), None)[1] if a[:2] == ("shutdown", "a") else orig(*a, **k)
+        gs = self.gs("a", "log")
+        order = self.order("[settings]\nshutdown_last = log\n")
+        kgr.reboot_vms(v, gs, dict(self.CFG, SHUTDOWN_TIMEOUT="1"), "", order)
+        self.assertNotIn(("shutdown", "log"), v.calls)
+        self.assertEqual(gs[1].status, "failed")
+        self.assertIn("shutdown_last", gs[1].result)
+        self.assertEqual(v.states, {"a": "running", "log": "running"})
+
+    def test_exception_in_start_phase_still_starts_the_vms(self):
+        v = MultiVirsh(["a", "b"])
+        orig = v.run
+        def run(*a, **k):
+            if a[:2] == ("start", "a") and k.get("check", True):
+                raise RuntimeError("bug")
+            return orig(*a, **k)
+        v.run = run
+        gs = self.gs("a", "b")
+        kgr.reboot_vms(v, gs, dict(self.CFG, SHUTDOWN_TIMEOUT="5"), "", kgr.BootOrder())
+        self.assertEqual(v.states, {"a": "running", "b": "running"})
+        self.assertIn("internal error", gs[0].result)
+        self.assertEqual(gs[1].status, "done", gs[1].result)
+
+    def test_transient_refused_before_the_pre_hook(self):
+        d = tempfile.mkdtemp()
+        hook, log = os.path.join(d, "g1"), os.path.join(d, "trace")
+        with open(hook, "w") as f:
+            f.write(f'#!/bin/sh\necho "$1" >> {log}\n')
+        os.chmod(hook, 0o755)
+        g = self.gs("g1")[0]
+        g.hook = hook
+        v = FakeVirsh([], persistent=False)
+        kgr.act(v, [g], dict(self.CFG, HOOK_DIR=d), "", kgr.BootOrder())
+        self.assertEqual(g.status, "failed")
+        self.assertFalse(os.path.exists(log), "the pre hook ran")
+
+    def test_signal_handler_starts_the_vms_again(self):
+        v = MultiVirsh(["a", "b", "c", "d"])
+        v.states.update(a="shut off", b="shut off")
+        exits = []
+        orig_exit, orig_out = kgr.os._exit, kgr._out
+        kgr.os._exit = lambda code: exits.append(code)
+        kgr._out = lambda text: None
+        try:
+            kgr.Run.virsh, kgr.Run.interrupted, kgr.Run.shutdown_timeout = v, False, 2
+            kgr.Run.stopped |= {"a", "b", "c", "d"}
+            kgr.Run.requested |= {"a", "c", "d"}     # b never got the request: not waited for
+            kgr.Run.starting |= {"d"}               # d is being started: not waited for
+            t0 = time.monotonic()
+            kgr.interrupted(signal.SIGINT, None)
+            waited = time.monotonic() - t0
+        finally:
+            kgr.os._exit, kgr._out = orig_exit, orig_out
+            kgr.Run.interrupted = False
+            kgr.Run.stopped.clear(); kgr.Run.requested.clear(); kgr.Run.starting.clear()
+        self.assertEqual(exits, [130])
+        self.assertIn(("start", "a"), v.calls)
+        self.assertNotIn(("start", "b"), v.calls)   # not shut down by us
+        self.assertNotIn(("start", "c"), v.calls)   # still running after the wait
+        self.assertNotIn(("start", "d"), v.calls)   # running: started already
+        self.assertLess(waited, 3.5)                # c only: SHUTDOWN_TIMEOUT 2 s
 
 
 if __name__ == "__main__":

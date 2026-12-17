@@ -37,6 +37,16 @@
 # pending changes of the domain too) or virsh reboot (warm). Afterwards the VM
 # is checked again.
 #
+# The VMs are checked in parallel (CHECK_PARALLEL); the output of each VM is
+# shown as a whole, in order. Then the VMs that are ready are handled: pre
+# hooks, service restarts one VM after the other, and all reboots together,
+# with the start and stop order and timing of vm-boot-order-2 (BOOT_ORDER, its
+# configuration file): shutdowns in parallel (max_parallel_shutdowns, in the
+# stop order, shutdown_last after all others, the request repeated every
+# shutdown_retry_interval), starts one after the other in [start_order],
+# waiting after each like vm-boot-order-2 (min_wait, disk utilization, the VM's
+# time), then waiting for the boots, post hooks and checks in parallel.
+#
 # Usage: kvm-guest-reboot [-n | -f] [-w] [-o OS[,OS...]] [-c FILE] [VM ...]
 #        kvm-guest-reboot -l [-c FILE] [VM ...]
 #        kvm-guest-reboot -x [-i] [-t SECONDS] VM -- COMMAND [ARG ...]
@@ -61,6 +71,7 @@
 import argparse
 import base64
 import collections
+import configparser
 import datetime
 import fcntl
 import fnmatch
@@ -68,15 +79,18 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import syslog
+import threading
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 NAME = "kvm-guest-reboot"
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 CONFIG_FILE = f"/etc/{NAME}.conf"
 LOCK_FILE = f"/run/{NAME}.lock"
 LOG_BASE = f"/var/log/{NAME}"
@@ -114,6 +128,8 @@ DEFAULTS = {
     "SHUTDOWN_TIMEOUT": "300",
     "FORCE_OFF": "no",              # destroy the VM if the shutdown times out
     "BOOT_TIMEOUT": "600",
+    "BOOT_ORDER": "/etc/vm-boot-order-2.conf",  # start/stop order and timing; empty: none
+    "CHECK_PARALLEL": "8",          # VMs checked at the same time
     "RETRY_INTERVAL": "600",
     "RETRY_DEADLINE": "7200",       # seconds after the start of the run
     "HOOK_TIMEOUT": "120",
@@ -134,32 +150,54 @@ class Error(Exception):
 
 # --- output and logs ---------------------------------------------------------
 
-class Log:
-    """stdout, the VM's log file in the run's log directory, and the system log."""
+class VMLog:
+    """The output of one VM: its log file in the run's log directory, and stdout.
+    While VMs are checked in parallel, stdout is buffered and shown as a whole
+    (flush), in the order of the VMs; while VMs are rebooted together, it is
+    shown at once with the VM's name in front (live)."""
 
-    def __init__(self, directory):
-        self.dir = directory
+    lock = threading.RLock()     # re-entrant: the signal handler may run while the main thread prints
+
+    def __init__(self, directory, name):
+        self.name = name
+        self.live = False
+        self.lines = []
         self.file = None
-
-    def vm(self, name):
-        self.close()
-        if self.dir:
-            os.makedirs(self.dir, exist_ok=True)
-            self.file = open(os.path.join(self.dir, name + ".log"), "a", encoding="utf-8")
-
-    def close(self):
-        if self.file:
-            self.file.close()
-            self.file = None
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+            self.file = open(os.path.join(directory, name + ".log"), "a", encoding="utf-8")
 
     def __call__(self, text="", quiet=False):
         if not quiet:
-            print(text, flush=True)
+            if self.live:
+                with VMLog.lock:
+                    for line in str(text).splitlines() or [""]:
+                        print(f"{self.name}: {line}", flush=True)
+            else:
+                self.lines.append(str(text))
         if self.file:
             stamp = datetime.datetime.now().strftime("%F %T")
             for line in str(text).splitlines() or [""]:
                 self.file.write(f"{stamp} {line}\n")
             self.file.flush()
+
+    def flush(self):
+        with VMLog.lock:
+            for text in self.lines:
+                print(text, flush=True)
+        self.lines = []
+
+    def close(self):
+        self.flush()
+        if self.file:
+            self.file.close()
+            self.file = None
+
+
+def say(text=""):
+    """A line of the run itself (not of one VM) on stdout."""
+    with VMLog.lock:
+        print(text, flush=True)
 
 
 def syslog_msg(text, err=False):
@@ -186,8 +224,10 @@ def read_config(path):
                 raise Error(f"{path}:{n}: unknown setting {key}")
             cfg[key] = " ".join(shlex.split(value, comments=True))
     for key in ("SHUTDOWN_TIMEOUT", "BOOT_TIMEOUT", "RETRY_INTERVAL", "RETRY_DEADLINE",
-                "HOOK_TIMEOUT", "EXEC_TIMEOUT"):
+                "HOOK_TIMEOUT", "EXEC_TIMEOUT", "CHECK_PARALLEL"):
         cfg_int(cfg, key)
+    if cfg_int(cfg, "CHECK_PARALLEL") < 1:
+        raise Error("CHECK_PARALLEL must be at least 1")
     if cfg["REBOOT_MODE"] not in ("cold", "warm"):
         raise Error("REBOOT_MODE must be cold or warm")
     for key in ("HOST_QEMU", "PENDING_CONFIG", "HOST_FIRMWARE"):
@@ -205,6 +245,114 @@ def cfg_int(cfg, key):
         return int(cfg[key])
     except ValueError:
         raise Error(f"{key} must be a number, not {cfg[key]!r}")
+
+
+# --- start and stop order (vm-boot-order-2) --------------------------------------
+
+class BootOrder:
+    """The start and stop order and timing of vm-boot-order-2, read from its
+    configuration file (BOOT_ORDER): [start_order] (VM = seconds to wait at most
+    after its start), [stop_order] (default: the start order reversed) and from
+    [settings] max_parallel_shutdowns, shutdown_retry_interval, shutdown_last,
+    disk, util_limit, min_wait, iostat_interval and default_wait. Without the
+    file: the order of the run, up to 5 shutdowns at a time, no waiting."""
+
+    SETTINGS = (("max_parallel_shutdowns", int), ("shutdown_retry_interval", float), ("disk", str),
+                ("util_limit", float), ("min_wait", float), ("iostat_interval", int),
+                ("default_wait", float))
+
+    def __init__(self, path=""):
+        self.path = path if path and os.path.exists(path) else ""
+        self.start = []                 # [(name, seconds to wait at most after its start)]
+        self.stop = []
+        self.last = []                  # shut down after all others
+        self.max_parallel_shutdowns = 5
+        self.shutdown_retry_interval = 30.0
+        self.disk = ""                  # iostat -N name; empty: wait the full time
+        self.util_limit = 80.0
+        self.min_wait = 5.0
+        self.iostat_interval = 5
+        self.default_wait = 0.0
+        if self.path:
+            try:
+                self._load()
+            except (OSError, configparser.Error, ValueError) as e:
+                raise Error(f"BOOT_ORDER {self.path}: {e}")
+        if self.max_parallel_shutdowns < 1:
+            raise Error(f"BOOT_ORDER {self.path}: max_parallel_shutdowns must be at least 1")
+        if self.iostat_interval < 1:
+            raise Error(f"BOOT_ORDER {self.path}: iostat_interval must be at least 1")
+
+    def _load(self):
+        p = configparser.ConfigParser(allow_no_value=True, delimiters=("=",), inline_comment_prefixes=("#",))
+        p.optionxform = str             # VM names are case sensitive
+        with open(self.path, encoding="utf-8") as f:
+            p.read_file(f)
+        if p.has_section("settings"):
+            settings = p["settings"]
+            for key, conv in self.SETTINGS:
+                if settings.get(key):
+                    setattr(self, key, conv(settings[key]))
+            self.last = (settings.get("shutdown_last") or "").replace(",", " ").split()
+        if p.has_section("start_order"):
+            self.start = [(n, float(w) if w else self.default_wait) for n, w in p["start_order"].items()]
+        if p.has_section("stop_order"):
+            self.stop = list(p["stop_order"])
+        else:
+            self.stop = [n for n, _ in reversed(self.start)]
+
+    def start_sorted(self, names):
+        """names in the start order; names not in it at the end, in their order."""
+        known = [n for n, _ in self.start if n in names]
+        return known + [n for n in names if n not in known]
+
+    def stop_sorted(self, names):
+        """(first, last): names in the stop order, names not in it first (nothing is
+        known about what they depend on), those of shutdown_last in last."""
+        known = [n for n in self.stop if n in names]
+        seq = [n for n in names if n not in known] + known
+        return [n for n in seq if n not in self.last], [n for n in seq if n in self.last]
+
+    def wait_after(self, name):
+        return dict(self.start).get(name, self.default_wait)
+
+
+def disk_utilization(disk, interval):
+    """%util of disk measured over interval seconds, None if iostat does not know it."""
+    out = subprocess.run(["iostat", "-ymxN", "-o", "JSON", str(interval), "1"],
+                         capture_output=True, text=True, check=True, timeout=interval + 30).stdout
+    for dev in json.loads(out)["sysstat"]["hosts"][0]["statistics"][0]["disk"]:
+        if dev["disk_device"] == disk:
+            return dev["util"]
+    return None
+
+
+def wait_after_start(order, max_wait, log):
+    """After a VM start, before the next one (as vm-boot-order-2): max_wait seconds,
+    or less once order.disk is below order.util_limit (at least order.min_wait)."""
+    deadline = time.monotonic() + max_wait
+    if max_wait <= 0:
+        return
+    if not order.disk or max_wait <= order.min_wait or not shutil.which("iostat"):
+        log(f"waiting {max_wait:g} s before the next start")
+        time.sleep(max(0.0, deadline - time.monotonic()))
+        return
+    start = time.monotonic()
+    time.sleep(max(0.0, order.min_wait - order.iostat_interval))  # the first sample takes that long itself
+    while time.monotonic() + order.iostat_interval <= deadline and not Run.interrupted:
+        try:
+            util = disk_utilization(order.disk, order.iostat_interval)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as e:
+            log(f"cannot measure the disk utilization ({e}), waiting the full {max_wait:g} s")
+            break
+        if util is None:
+            log(f"disk {order.disk} not found by iostat, waiting the full {max_wait:g} s")
+            break
+        if util < order.util_limit:
+            log(f"disk {order.disk} at {util:.0f} % (< {order.util_limit:g} %), next start after "
+                f"{time.monotonic() - start:.0f} s")
+            return
+    time.sleep(max(0.0, deadline - time.monotonic()))
 
 
 # --- libvirt and the guest agent -------------------------------------------------
@@ -416,20 +564,71 @@ def wait_until(pred, timeout, interval=2):
 
 
 class Run:
-    """State of one run, for the signal handler: a VM shut down by us is started again."""
-    stopped_vm = None
+    """State of one run, for the signal handler: VMs shut down by us are started again."""
+    stopped = set()             # VMs we are shutting down or shut down, and not started again yet
+    requested = set()           # of those: the ones that got a shutdown request
+    left_running = set()        # of those: not off within SHUTDOWN_TIMEOUT (may still go off)
+    starting = set()            # of those: being started right now (running is not "still shutting down")
+    lock = threading.RLock()    # re-entrant: the signal handler runs in the main thread
+    interrupted = False
+    shutdown_timeout = 300
     virsh = None
 
 
+def _out(text):
+    """Write to stdout without locks or buffering (signal handler); a closed terminal is ignored."""
+    try:
+        os.write(1, text.encode())
+    except OSError:
+        pass
+
+
 def interrupted(signum, frame):
-    vm = Run.stopped_vm
-    msg = "interrupted"
-    if vm and Run.virsh and Run.virsh.state(vm) == "shut off":
-        Run.virsh.run("start", vm, check=False)
-        msg += f" during the reboot of {vm}: started it again"
-    print("\n" + msg, flush=True)
-    syslog_msg(msg, err=bool(vm))
-    sys.exit(130)
+    if Run.interrupted:         # a second interruption: leave at once
+        with Run.lock:
+            left = sorted(Run.stopped)
+        msg = "interrupted again, leaving now" + (": possibly still off: " + " ".join(left) if left else "")
+        _out("\n" + msg + "\n")
+        syslog_msg(msg, err=bool(left))
+        os._exit(130)
+    with Run.lock:
+        Run.interrupted = True  # under the lock: no thread sends a shutdown request after this
+        pending = set(Run.requested & Run.stopped)
+        Run.stopped -= Run.stopped - Run.requested     # never asked to shut down: nothing to undo
+        being_started = pending & Run.starting
+        pending -= being_started
+    started, msg = [], "interrupted"
+    for vm in sorted(being_started):    # started or being started: once more, if it is off
+        try:
+            if Run.virsh.state(vm) == "shut off":
+                Run.virsh.run("start", vm, check=False)
+                started.append(vm)
+        except Exception:       # the handler must get to the end
+            pass
+    if pending:
+        _out(f"\ninterrupted: waiting up to {Run.shutdown_timeout} s for VMs that are shutting down, to "
+             f"start them again: {' '.join(sorted(pending))} (interrupt again to leave now)\n")
+        deadline = time.monotonic() + Run.shutdown_timeout
+        while pending and time.monotonic() < deadline:
+            for vm in sorted(pending):
+                try:
+                    if Run.virsh.state(vm) == "shut off":
+                        Run.virsh.run("start", vm, check=False)
+                        started.append(vm)
+                        pending.discard(vm)
+                except Exception:
+                    pass
+            if pending:
+                time.sleep(2)
+    if pending or started:
+        msg += " during the reboot"
+        if started:
+            msg += ": started again: " + " ".join(started)
+    if pending:
+        msg += "; still running, not shut down (yet): " + " ".join(sorted(pending))
+    _out("\n" + msg + "\n")
+    syslog_msg(msg, err=bool(started or pending))
+    os._exit(130)               # threads still waiting for VMs must not hold up the exit
 
 
 def failed_units(v, vm, cfg):
@@ -475,39 +674,238 @@ def wait_booted(v, vm, cfg, log, before=None):
     return f"system {state}" + (f", {new}" if new else "")
 
 
-def do_reboot(v, vm, cfg, log, cold=False, before=None):
-    """cold=True: a new QEMU process is needed (HOST_QEMU), REBOOT_MODE=warm is not enough."""
-    mode = "cold" if cold else cfg["REBOOT_MODE"]
-    if mode == "cold" and not v.persistent(vm):
-        if cold:
+def reboot_mode(v, g, cfg):
+    """cold or warm for this VM; raises Error if it needs a cold restart that is not possible."""
+    mode = "cold" if g.det["cold"] else cfg["REBOOT_MODE"]
+    if mode == "cold" and not v.persistent(g.name):
+        if g.det["cold"]:
             raise Error("transient VM: a new QEMU process needs shutdown and start, "
                         "which would remove the VM; restart it by hand")
-        log("transient VM: virsh reboot instead of shutdown and start")
+        g.log("transient VM: virsh reboot instead of shutdown and start")
         mode = "warm"
-    if mode == "warm":
-        log("virsh reboot")
-        v.run("reboot", vm)
-        wait_until(lambda: not v.agent_ping(vm), 120, 2)
-    else:
-        log("virsh shutdown")
-        Run.stopped_vm = vm     # from here on, an interruption starts the VM again
+    return mode
+
+
+def stop_vm(v, g, cfg, order):
+    """Shut down one VM (cold restart; run in a thread). The request is repeated every
+    order.shutdown_retry_interval seconds; after SHUTDOWN_TIMEOUT the VM is destroyed
+    with FORCE_OFF=yes, else left running. Returns None, or the problem."""
+    vm, t = g.name, cfg_int(cfg, "SHUTDOWN_TIMEOUT")
+    start = time.monotonic()
+    g.log("virsh shutdown")
+    with Run.lock:
+        if Run.interrupted:     # queued behind others when the run was interrupted
+            return "not shut down: interrupted"
+        Run.stopped.add(vm)     # from here on, an interruption waits for the VM and starts it again
+        Run.requested.add(vm)   # before the call: the request may take effect even if virsh is killed
+    try:
+        v.run("shutdown", vm)
+    except Error as e:
+        with Run.lock:
+            Run.stopped.discard(vm)
+            Run.requested.discard(vm)
+        return f"virsh shutdown failed: {e}"
+    next_request = start + order.shutdown_retry_interval
+    while v.state(vm) != "shut off":
+        if Run.interrupted:
+            return "interrupted"
+        now = time.monotonic()
+        if now >= start + t:
+            if cfg["FORCE_OFF"] != "yes":
+                with Run.lock:
+                    Run.left_running.add(vm)    # it may still go off: checked again at the end
+                return f"not shut down within {t} s, left running (FORCE_OFF=no)"
+            g.log(f"not shut down within {t} s: virsh destroy")
+            v.run("destroy", vm)
+            break
+        if now >= next_request:
+            # a guest that is busy may miss the first request
+            g.log("virsh shutdown (again)")
+            v.run("shutdown", vm, check=False)
+            next_request = now + order.shutdown_retry_interval
+        time.sleep(2)
+    g.log(f"shut off after {int(time.monotonic() - start)} s")
+    return None
+
+
+def stop_vms(v, gs, cfg, order):
+    """Shut down the VMs gs, up to order.max_parallel_shutdowns at a time, in the stop
+    order, those of shutdown_last after all others. Returns {name: problem}."""
+    by_name = {g.name: g for g in gs}
+    first, last = order.stop_sorted([g.name for g in gs])
+    problems = {}
+    for group in (first, last):
+        if not group:
+            continue
+        if group is last and first:
+            if problems:
+                for n in last:
+                    problems[n] = ("not shut down: shutdown_last, and other VMs did not shut down ("
+                                   + " ".join(sorted(problems)) + ")")
+                say("not shutting down " + " ".join(last) + ": other VMs did not shut down")
+                break
+            say("all others are shut off, now: " + " ".join(last))
+        with ThreadPoolExecutor(max_workers=order.max_parallel_shutdowns) as pool:
+            # the executor starts the jobs in the order they are submitted
+            futures = {pool.submit(stop_vm, v, by_name[n], cfg, order): n for n in group}
+            for f in as_completed(futures):
+                try:
+                    problem = f.result()
+                except (Error, subprocess.SubprocessError) as e:
+                    problem = str(e)
+                except Exception as e:      # a bug: report it, the cleanup still runs
+                    problem = f"internal error: {e!r}"
+                if problem:
+                    problems[futures[f]] = problem
+    return problems
+
+
+def start_vms(v, gs, cfg, order):
+    """Start the shut off VMs (cold) and reboot the others (warm) of gs, one after the
+    other in the start order, waiting after each as vm-boot-order-2 does.
+    Returns {name: problem}."""
+    by_name = {g.name: g for g in gs}
+    names = order.start_sorted([g.name for g in gs])
+    problems = {}
+    for i, vm in enumerate(names):
+        g = by_name[vm]
         try:
-            v.run("shutdown", vm)
-            t = cfg_int(cfg, "SHUTDOWN_TIMEOUT")
-            if not wait_until(lambda: v.state(vm) == "shut off", t, 3):
-                if cfg["FORCE_OFF"] != "yes":
-                    raise Error(f"not shut down within {t} s, left running (FORCE_OFF=no)")
-                log(f"not shut down within {t} s: virsh destroy")
-                v.run("destroy", vm)
-            log("virsh start")
-            v.run("start", vm)
-        finally:
-            # whatever went wrong: a VM we shut down must not stay off
+            if g.mode == "cold":
+                g.log("virsh start")
+                with Run.lock:
+                    Run.starting.add(vm)
+                try:
+                    v.run("start", vm)
+                except Error as e:
+                    g.log(f"start failed ({e}), trying once more")
+                    v.run("start", vm, check=False)
+                    if v.state(vm) == "shut off":
+                        raise
+                with Run.lock:
+                    for st in (Run.stopped, Run.requested, Run.left_running, Run.starting):
+                        st.discard(vm)
+            else:
+                g.log("virsh reboot")
+                v.run("reboot", vm)
+                wait_until(lambda: not v.agent_ping(vm), 120, 2)
+        except (Error, subprocess.SubprocessError) as e:
+            problems[vm] = f"{'start' if g.mode == 'cold' else 'reboot'} failed: {e}"
+            continue
+        except Exception as e:      # a bug: report it, go on with the other VMs
+            problems[vm] = f"internal error: {e!r}"
+            continue
+        if i < len(names) - 1:
+            try:
+                wait_after_start(order, order.wait_after(vm), g.log)
+            except Exception as e:
+                g.log(f"waiting after the start failed ({e!r}), going on")
+    return problems
+
+
+def forget(vm):
+    """The run is done with vm: an interruption does not need to start it again."""
+    with Run.lock:
+        for st in (Run.stopped, Run.requested, Run.left_running, Run.starting):
+            st.discard(vm)
+
+
+def watch_late(v, vm, problems):
+    """vm was left running after SHUTDOWN_TIMEOUT but got the shutdown request: if it
+    goes off within another SHUTDOWN_TIMEOUT, start it again (it must not stay off)."""
+    deadline = time.monotonic() + Run.shutdown_timeout
+    try:
+        while not Run.interrupted:
             if v.state(vm) == "shut off":
-                log("starting the VM again")
+                say(f"{vm}: went off after all, starting the VM again")
                 v.run("start", vm, check=False)
-            Run.stopped_vm = None
-    return wait_booted(v, vm, cfg, log, before)
+                problems[vm] = problems.get(vm, "left running") + "; it went off later and was started again"
+                break
+            if time.monotonic() >= deadline:    # checked once more after the last sleep
+                break
+            time.sleep(min(2, max(0.1, deadline - time.monotonic())))
+    finally:
+        if not Run.interrupted:     # an interruption takes care of it
+            forget(vm)
+
+
+def reboot_vms(v, gs, cfg, script, order):
+    """Reboot the VMs gs together: shut down the cold ones in parallel, start them (and
+    reboot the warm ones) in the start order, then wait for each to boot, run its
+    post hook and check it again, in parallel. Sets g.status and g.result."""
+    for g in gs:
+        if not g.mode:
+            try:
+                g.mode = reboot_mode(v, g, cfg)
+            except Error as e:
+                g.status, g.result = "failed", f"FAILED: {e}"
+    gs = [g for g in gs if g.status == "ready"]
+    cold = [g for g in gs if g.mode == "cold"]
+    warm = [g for g in gs if g.mode != "cold"]
+    Run.shutdown_timeout = cfg_int(cfg, "SHUTDOWN_TIMEOUT")
+    problems = {}
+    late, ok = [], False
+    try:
+        if cold:
+            say("shutting down: " + " ".join(sum(order.stop_sorted([g.name for g in cold]), [])))
+        problems.update(stop_vms(v, cold, cfg, order))
+        starting = [g for g in cold + warm if g.name not in problems]
+        if starting:
+            say("starting: " + " ".join(order.start_sorted([g.name for g in starting])))
+        problems.update(start_vms(v, starting, cfg, order))
+        ok = True
+    finally:
+        # whatever went wrong: a VM we shut down must not stay off. A VM left running
+        # after SHUTDOWN_TIMEOUT may have gone off since.
+        with Run.lock:
+            stopped = sorted(Run.stopped)
+        for vm in stopped:
+            try:
+                if v.state(vm) == "shut off":
+                    say(f"{vm}: off, starting the VM again")
+                    v.run("start", vm, check=False)
+                    if vm in Run.left_running and vm in problems:
+                        problems[vm] += "; it went off later and was started again"
+                elif vm in Run.left_running:
+                    late.append(vm)     # still going down perhaps: watched below, stays in Run.stopped
+                    continue
+            except Exception as e:      # keep going: the next VM must be checked too
+                say(f"{vm}: cannot check or start it: {e!r}")
+                problems.setdefault(vm, f"may be off: {e!r}")
+            forget(vm)
+        if late and not ok:             # an exception is on its way: watch them here
+            for vm in late:
+                watch_late(v, vm, problems)
+            late = []
+    for g in gs:
+        if g.name in problems:
+            g.status, g.result = "failed", f"FAILED: {problems[g.name]}"
+    booting = [g for g in gs if g.status == "ready"]
+    if late:
+        say("watching VMs left running for another " + str(Run.shutdown_timeout)
+            + " s, in case they go off: " + " ".join(late))
+
+    def boot(g):
+        try:
+            finish(v, g, cfg, script, wait_booted(v, g.name, cfg, g.log, g.before))
+        except (Error, subprocess.SubprocessError) as e:
+            g.status, g.result = "failed", f"FAILED: {e}"
+        except Exception as e:      # a bug must not stop the other VMs of the batch
+            g.status, g.result = "failed", f"FAILED: internal error: {e!r}"
+
+    def watch(vm):
+        try:
+            watch_late(v, vm, problems)
+        except Exception as e:
+            say(f"{vm}: watching it failed: {e!r}")
+        for g in gs:        # g.result was set before the watch
+            if g.name == vm and vm in problems:
+                g.result = f"FAILED: {problems[vm]}"
+
+    if booting or late:
+        with ThreadPoolExecutor(max_workers=len(booting) + len(late)) as pool:
+            jobs = [pool.submit(boot, g) for g in booting] + [pool.submit(watch, vm) for vm in late]
+            for j in jobs:
+                j.result()
 
 
 def do_restart(v, vm, units, cfg, log):
@@ -564,6 +962,8 @@ class VM:
         self.status = "pending"   # pending busy done nothing skipped refused failed
         self.result = ""
         self.described = ""       # what the VM needs, as logged before the outcome
+        self.log = lambda *a, **k: None
+        self.det, self.action, self.items, self.hook, self.before, self.mode = {}, "none", [], None, None, ""
 
 
 def outcome(g):
@@ -791,12 +1191,14 @@ def detect(v, vm, script, cfg):
     return out, det
 
 
-def handle(v, g, cfg, script, args, log):
-    """One attempt for one VM; sets g.status and g.result."""
-    vm = g.name
+def assess(v, g, cfg, script, args):
+    """Detect what the VM needs and ask its hook (check). Sets g.status: nothing,
+    busy, skipped, refused, done (check only) or ready (to act on), and g.result."""
+    vm, log = g.name, g.log
     raw, det = detect(v, vm, script, cfg)
     log(raw.rstrip(), quiet=True)
     action, items = plan(det, cfg)
+    g.det, g.action, g.items = det, action, items
     g.described = describe(action, items)
     log(g.described)
     if action == "none":
@@ -812,10 +1214,10 @@ def handle(v, g, cfg, script, args, log):
     if blocked:
         g.status, g.result = "refused", f"{describe(action, items)}, REFUSED: {blocked}"
         return
-    hook = None if args.force else find_hook(cfg, vm)
+    g.hook = None if args.force else find_hook(cfg, vm)
     if args.force:
         verdict, why = 0, "not asked (-f)"
-    elif hook is None:
+    elif g.hook is None:
         if cfg["MISSING_HOOK"] == "allow":
             verdict, why = 0, "no hook, MISSING_HOOK=allow"
         else:
@@ -823,8 +1225,8 @@ def handle(v, g, cfg, script, args, log):
             g.result = f"{describe(action, items)}, SKIPPED: no hook {cfg['HOOK_DIR']}/{vm}"
             return
     else:
-        verdict, why = run_hook(cfg, hook, vm, "check", action, items, args.check_only)
-        log(f"hook {os.path.basename(hook)} check: exit code {verdict}: {why}")
+        verdict, why = run_hook(cfg, g.hook, vm, "check", action, items, args.check_only)
+        log(f"hook {os.path.basename(g.hook)} check: exit code {verdict}: {why}")
     if verdict == EX_TEMPFAIL:
         g.status, g.result = "busy", f"{describe(action, items)}, BUSY: {why or 'the hook says not now'}"
         return
@@ -834,29 +1236,35 @@ def handle(v, g, cfg, script, args, log):
     if args.check_only:
         g.status, g.result = "done", f"would {describe(action, items)}, hook: {why or 'ok'}"
         return
-    before = failed_units(v, vm, cfg)
-    if before:
-        log("failed before: " + " ".join(sorted(before)))
-    if hook:
-        code, out = run_hook(cfg, hook, vm, "pre", action, items, False)
-        log(f"hook {os.path.basename(hook)} pre: exit code {code}{': ' + out if out else ''}")
+    g.status = "ready"
+
+
+def prepare(v, g, cfg):
+    """Right before acting on a ready VM: its failed units, and its pre hook.
+    Returns False (and sets the result) if the pre hook fails."""
+    g.before = failed_units(v, g.name, cfg)
+    if g.before:
+        g.log("failed before: " + " ".join(sorted(g.before)))
+    if g.hook:
+        code, out = run_hook(cfg, g.hook, g.name, "pre", g.action, g.items, False)
+        g.log(f"hook {os.path.basename(g.hook)} pre: exit code {code}{': ' + out if out else ''}")
         if code != 0:
-            g.status, g.result = "refused", f"{describe(action, items)}, SKIPPED: the pre hook failed: {out}"
-            return
-    if action == "reboot":
-        problem = do_reboot(v, vm, cfg, log, cold=det["cold"], before=before)
-    else:
-        problem = do_restart(v, vm, items, cfg, log)
-        new = new_failures(v, vm, cfg, before, log)
-        problem = "; ".join(x for x in (problem, new) if x) or None
+            g.status, g.result = "refused", f"{g.described}, SKIPPED: the pre hook failed: {out}"
+            return False
+    return True
+
+
+def finish(v, g, cfg, script, problem):
+    """After the reboot or restart: post hook, detection again; sets g.status and g.result."""
+    action, items = g.action, g.items
     post = ""
-    if hook:
-        code, out = run_hook(cfg, hook, vm, "post", action, items, False)
-        log(f"hook {os.path.basename(hook)} post: exit code {code}{': ' + out if out else ''}")
+    if g.hook:
+        code, out = run_hook(cfg, g.hook, g.name, "post", action, items, False)
+        g.log(f"hook {os.path.basename(g.hook)} post: exit code {code}{': ' + out if out else ''}")
         if code != 0:
             post = f"HOOK FAILED: post: {out}"
-    raw, again = detect(v, vm, script, cfg)
-    log(raw.rstrip(), quiet=True)
+    raw, again = detect(v, g.name, script, cfg)
+    g.log(raw.rstrip(), quiet=True)
     again_action, again_items = plan(again, cfg)
     left = ""
     if again_action == "reboot" and action == "reboot":
@@ -866,8 +1274,46 @@ def handle(v, g, cfg, script, args, log):
     done = "rebooted (" + "; ".join(items) + ")" if action == "reboot" else \
         f"restarted {len(items)} service(s): " + " ".join(items)
     extra = [x for x in (problem, left, post) if x]
-    g.status = "failed" if (problem or left or post) else "done"
+    g.status = "failed" if extra else "done"
     g.result = done + (", FAILED: " + "; ".join(extra) if extra else "")
+
+
+def act(v, gs, cfg, script, order):
+    """Act on the ready VMs gs: pre hooks, service restarts one VM after the other,
+    then all reboots together (reboot_vms)."""
+    ready = []
+    for g in gs:
+        try:
+            if g.action == "reboot":
+                g.mode = reboot_mode(v, g, cfg)     # a refusal before the pre hook runs
+            if prepare(v, g, cfg):
+                ready.append(g)
+        except (Error, subprocess.SubprocessError) as e:
+            g.status, g.result = "failed", f"FAILED: {e}"
+        except Exception as e:      # a bug in one VM must not stop the others
+            g.status, g.result = "failed", f"FAILED: internal error: {e!r}"
+    for g in ready:
+        if g.action != "restart":
+            continue
+        try:
+            problem = do_restart(v, g.name, g.items, cfg, g.log)
+            new = new_failures(v, g.name, cfg, g.before, g.log)
+            finish(v, g, cfg, script, "; ".join(x for x in (problem, new) if x) or None)
+        except (Error, subprocess.SubprocessError) as e:
+            g.status, g.result = "failed", f"FAILED: {e}"
+        except Exception as e:
+            g.status, g.result = "failed", f"FAILED: internal error: {e!r}"
+    reboots = [g for g in ready if g.action == "reboot"]
+    if reboots:
+        reboot_vms(v, reboots, cfg, script, order)
+
+
+def handle(v, g, cfg, script, args, log, order=None):
+    """Check one VM and act on it (as a run with only this VM does)."""
+    g.log = log
+    assess(v, g, cfg, script, args)
+    if g.status == "ready":
+        act(v, [g], cfg, script, order or BootOrder())
 
 
 def select(v, cfg, names, oses):
@@ -954,13 +1400,14 @@ def checks_text(det):
 def cmd_list(v, cfg, args):
     script = load_detect_script()
     names = args.vms or v.running()
-    print(f"{'VM':<24} {'OS':<16} {'HOOK':<6} NEEDS")
-    for n in names:
+    running = v.running()
+
+    def row(n):
         os_id, _ = v.osinfo(n)
         hook = find_hook(cfg, n)
         hook = "-" if not hook else ("own" if os.path.basename(hook) == n else "default")
         if not os_id:
-            need = "(no guest agent)" if n in v.running() else "(not running)"
+            need = "(no guest agent)" if n in running else "(not running)"
         else:
             try:
                 _, det = detect(v, n, script, cfg)
@@ -971,9 +1418,14 @@ def cmd_list(v, cfg, args):
                 if blocked:
                     need += f", REFUSED: {blocked}"
                 need += f"  [{checks_text(det)}]"
-            except (Error, subprocess.TimeoutExpired) as e:
+            except (Error, subprocess.SubprocessError) as e:
                 need = f"ERROR: {e}"
-        print(f"{n:<24} {os_id or '-':<16} {hook:<6} {need}")
+        return f"{n:<24} {os_id or '-':<16} {hook:<6} {need}"
+
+    print(f"{'VM':<24} {'OS':<16} {'HOOK':<6} NEEDS")
+    with ThreadPoolExecutor(max_workers=cfg_int(cfg, "CHECK_PARALLEL")) as pool:
+        for line in pool.map(row, names):
+            print(line, flush=True)
     for line in host_services_text():
         print(line)
     return 0
@@ -989,10 +1441,10 @@ def cmd_exec(v, args):
 
 def cmd_run(v, cfg, args):
     script = load_detect_script()
+    order = BootOrder(cfg["BOOT_ORDER"])
     oses = [o for x in args.os for o in x.split(",") if o]
     selected, explicit = select(v, cfg, args.vms, oses)
     logdir = os.path.join(LOG_BASE, datetime.datetime.now().strftime("%F_%H%M"))
-    log = Log(logdir)
     check = " (check only)" if args.check_only else ""
     syslog_msg("start" + check)
     vms, summary, ignored = [], {}, []
@@ -1003,34 +1455,60 @@ def cmd_run(v, cfg, args):
             elif not reason.endswith("not selected"):
                 ignored.append(f"{n} ({reason})")
             continue
+        if any(g.name == n for g in vms):
+            continue            # named twice
         g = VM(n)
         g.os = os_id
+        summary[n] = None       # keeps the place of the VM in the summary
         vms.append(g)
     deadline = time.monotonic() + (0 if args.check_only or args.no_wait else cfg_int(cfg, "RETRY_DEADLINE"))
     interval = cfg_int(cfg, "RETRY_INTERVAL")
     attempt = 0
+
+    def check_vm(g):
+        g.log(f"=== {g.name} ({g.os})" + (f", attempt {attempt}" if attempt > 1 else ""))
+        g.described = ""
+        if v.state(g.name) != "running":
+            g.status, g.result = "skipped", "skipped, not running"
+        else:
+            try:
+                assess(v, g, cfg, script, args)
+            except (Error, subprocess.SubprocessError) as e:
+                g.status, g.result = "failed", f"FAILED: {e}"
+            except Exception as e:  # a bug must not stop the checks of the other VMs
+                g.status, g.result = "failed", f"FAILED: internal error: {e!r}"
+        if g.status != "ready" and outcome(g) != g.described:   # "nothing to do" only once
+            g.log(outcome(g))
+
     while True:
         attempt += 1
-        for g in vms:
-            if g.status not in ("pending", "busy"):
-                continue
-            log.vm(g.name)
-            log(f"=== {g.name} ({g.os})" + (f", attempt {attempt}" if attempt > 1 else ""))
-            g.described = ""
-            if v.state(g.name) != "running":
-                g.status, g.result = "skipped", "skipped, not running"
-            else:
-                try:
-                    handle(v, g, cfg, script, args, log)
-                except (Error, subprocess.TimeoutExpired) as e:
-                    g.status, g.result = "failed", f"FAILED: {e}"
-            log(outcome(g))
-        log.close()
+        todo = [g for g in vms if g.status in ("pending", "busy")]
+        for g in todo:
+            g.log = VMLog(logdir, g.name)
+        # all VMs at the same time; the output of each as a whole, in order
+        with ThreadPoolExecutor(max_workers=cfg_int(cfg, "CHECK_PARALLEL")) as pool:
+            futures = [pool.submit(check_vm, g) for g in todo]
+            for g, f in zip(todo, futures):
+                f.result()
+                g.log.flush()
+        ready = [g for g in todo if g.status == "ready"]
+        if ready:
+            say()
+            for what in ("reboot", "restart"):
+                names = [g.name for g in ready if g.action == what]
+                if names:
+                    say(f"=== {what}: " + " ".join(names))
+            for g in ready:
+                g.log.live = True
+            act(v, ready, cfg, script, order)
+            for g in ready:
+                g.log(outcome(g))
+        for g in todo:
+            g.log.close()
         busy = [g for g in vms if g.status == "busy"]
         if not busy or time.monotonic() + interval > deadline:
             break
-        print(f"\n{len(busy)} VM(s) busy, next try in {interval} s: "
-              + " ".join(g.name for g in busy), flush=True)
+        say(f"\n{len(busy)} VM(s) busy, next try in {interval} s: " + " ".join(g.name for g in busy))
         time.sleep(interval)
     for g in vms:
         if g.status == "busy":

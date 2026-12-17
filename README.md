@@ -81,8 +81,52 @@ read before the reboot or restart and compared afterwards: only units that
 failed because of it count (a VM that was already degraded with the same
 failed units is not reported as failed).
 
-VMs are handled one after the other. Failures and VMs without a hook are
-logged with priority `err`, so that a log monitor can report them right away.
+Failures and VMs without a hook are logged with priority `err`, so that a
+log monitor can report them right away.
+
+### Order and parallelism
+
+1. **Check:** all VMs are checked at the same time (detection and the `check`
+   hook, at most `CHECK_PARALLEL`, default 8); the output of each VM is shown
+   as a whole, in the order of the VMs. `-n` and `-l` end here.
+2. **Pre hooks and service restarts:** for the VMs that are ready, one VM after
+   the other.
+3. **Reboots, all together,** with the start and stop order and timing of
+   [vm-boot-order-2](https://github.com/Aikhjarto/vm-boot-order-2), read from
+   its configuration file (`BOOT_ORDER`, default `/etc/vm-boot-order-2.conf`):
+   - the VMs to cold restart are shut down in parallel, at most
+     `max_parallel_shutdowns` at a time, in the stop order (`[stop_order]`, else
+     `[start_order]` reversed; VMs not listed first, since nothing is known
+     about what depends on them), those of `shutdown_last` only after all
+     others are off. The shutdown request is repeated every
+     `shutdown_retry_interval` seconds. After `SHUTDOWN_TIMEOUT` the VM is left
+     running and reported, or destroyed with `FORCE_OFF=yes` (vm-boot-order-2's
+     own `shutdown_timeout` is not used);
+   - then they are started one after the other in `[start_order]` (VMs not
+     listed last), and VMs with a warm reboot are rebooted at their place in
+     that order. After each start it waits like vm-boot-order-2: at least
+     `min_wait`, then until the utilization of `disk` is below `util_limit`
+     (`iostat`, from sysstat), at most the seconds given for the VM;
+   - then, for all of them at the same time: waiting for the boot, the `post`
+     hook and the check whether the reboot did its job.
+
+   The output of these steps is shown at once, with the VM's name in front.
+   Without the file: the order of the run, up to 5 shutdowns at a time, no
+   waiting between starts.
+
+   If another VM did not shut down, the VMs of `shutdown_last` are not shut
+   down either (and reported). A VM left running after `SHUTDOWN_TIMEOUT` is
+   checked again at the end of the batch and started if it went off in the
+   meantime. If the run is interrupted (Ctrl+C, `systemctl stop`), it waits up
+   to `SHUTDOWN_TIMEOUT` for the VMs it asked to shut down, starts them again,
+   and lists any that are still running; a second interruption leaves at once
+   (and names the VMs that may still be off).
+
+Because of the batch: hooks of different VMs run at the same time (`check`
+up to `CHECK_PARALLEL`, `post` for all rebooted VMs), so a shared `default`
+hook must cope with that; and the `pre` hooks and the list of failed units
+are taken before the first VM goes down, so a unit that fails because
+another VM is down for a moment counts as a new failure.
 
 ## Requirements
 
@@ -205,6 +249,7 @@ comments; every setting is optional. The installed file lists all settings
 with their defaults: which VMs (`VMS`, `EXCLUDE`), `HOOK_DIR`,
 `MISSING_HOOK` (`skip` or `allow`), `ACTIONS` (e.g. only `restart`),
 `REBOOT_MODE`, `HOST_QEMU`, `PENDING_CONFIG`, `HOST_FIRMWARE`, `BOOT_CHECK`, `SHUTDOWN_TIMEOUT`, `FORCE_OFF`, `BOOT_TIMEOUT`,
+`BOOT_ORDER`, `CHECK_PARALLEL`,
 `RETRY_INTERVAL`, `RETRY_DEADLINE`, `HOOK_TIMEOUT`, `EXEC_TIMEOUT`,
 `REBOOT_INSTEAD`, `NEVER_RESTART`, `RESTART_LAST`.
 

@@ -9,3 +9,6 @@ Type=oneshot
 ExecStart=/usr/sbin/kvm-guest-reboot
 # the run may wait for busy guests (RETRY_DEADLINE) plus reboots
 TimeoutStartSec=4h
+# when stopped during a reboot, it waits up to SHUTDOWN_TIMEOUT (300 s) for VMs that
+# are shutting down, to start them again: give it that time
+TimeoutStopSec=6min
