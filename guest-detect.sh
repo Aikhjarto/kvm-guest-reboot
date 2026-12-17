@@ -8,6 +8,9 @@
 # Output, one KEY=VALUE per line:
 #   REBOOT=0|1
 #   REBOOT_REASON=<text>          (only if REBOOT=1; may repeat)
+#   REBOOT_CHECKS=<check> ...     (the reboot checks that apply in this guest:
+#                                  reboot-required needrestart zypper
+#                                  needs-restarting vmlinuz modules; informational)
 #   SERVICES=<unit> <unit> ...    (services to restart; may be empty)
 #   SERVICES_SOURCE=needrestart|zypper|needs-restarting|maps
 #   SYSTEMD_REEXEC=0|1            (PID 1 uses deleted files)
@@ -25,12 +28,17 @@ export PATH
 
 reboot=0
 reasons=""
+checks=""
 add_reason() { reboot=1; reasons="$reasons
 REBOOT_REASON=$1"; }
 
 # --- reboot -----------------------------------------------------------------
 
-# Debian/Ubuntu: packages (kernel, libc, dbus, ...) create /run/reboot-required
+# Debian/Ubuntu: packages (kernel, libc, dbus, ...) create /run/reboot-required, but
+# only with unattended-upgrades (kernel hook) or update-notifier-common installed
+if [ -e /etc/kernel/postinst.d/unattended-upgrades ] || [ -e /usr/share/update-notifier/notify-reboot-required ]; then
+    checks="$checks reboot-required"
+fi
 for f in /run/reboot-required /var/run/reboot-required; do
     if [ -f "$f" ]; then
         pkgs=""
@@ -42,18 +50,21 @@ done
 
 # openSUSE/SLES: zypper needs-rebooting exits 102 when a reboot is needed
 if command -v zypper >/dev/null 2>&1; then
+    checks="$checks zypper"
     zypper -q needs-rebooting >/dev/null 2>&1
     [ $? -eq 102 ] && add_reason "zypper needs-rebooting"
 fi
 
 # RHEL/Fedora: needs-restarting -r exits 1 when a reboot is needed
 if command -v needs-restarting >/dev/null 2>&1 && ! command -v zypper >/dev/null 2>&1; then
+    checks="$checks needs-restarting"
     needs-restarting -r >/dev/null 2>&1
     [ $? -eq 1 ] && add_reason "needs-restarting -r"
 fi
 
 # any distribution: the running kernel's modules are gone (kernel replaced)
 kver=$(uname -r)
+checks="$checks modules"
 if [ ! -d "/lib/modules/$kver" ] && [ ! -d "/usr/lib/modules/$kver" ]; then
     add_reason "modules of the running kernel $kver were removed"
 fi
@@ -66,6 +77,7 @@ for l in /boot/vmlinuz /vmlinuz; do
     [ -L "$l" ] || continue
     t=$(readlink -f "$l")
     [ -f "$t" ] || break
+    checks="$checks vmlinuz"
     case "${t##*/}" in
         vmlinuz) dver=${t%/vmlinuz}; dver=${dver##*/} ;;
         vmlinuz-*) dver=${t##*/vmlinuz-} ;;
@@ -86,6 +98,7 @@ unmanaged=""
 
 if command -v needrestart >/dev/null 2>&1; then
     source=needrestart
+    checks="$checks needrestart"
     out=$(needrestart -b -r l 2>/dev/null)
     services=$(printf '%s\n' "$out" | sed -n 's/^NEEDRESTART-SVC: *//p' | tr '\n' ' ')
     ksta=$(printf '%s\n' "$out" | sed -n 's/^NEEDRESTART-KSTA: *//p')
@@ -157,6 +170,7 @@ fi
 
 echo "REBOOT=$reboot"
 [ -n "$reasons" ] && printf '%s\n' "$reasons" | sed '/^$/d'
+echo "REBOOT_CHECKS=${checks# }"
 echo "SERVICES=$services"
 echo "SERVICES_SOURCE=$source"
 echo "SYSTEMD_REEXEC=$reexec"

@@ -156,6 +156,17 @@ class ParseAndPlan(unittest.TestCase):
         self.assertEqual(kgr.plan(d, self.cfg), ("restart", ["systemd-manager"]))
 
 
+class Checks(unittest.TestCase):
+    def test_parse_and_text(self):
+        d = kgr.parse_detect(detect_text() + "REBOOT_CHECKS=modules vmlinuz\n")
+        self.assertEqual(d["checks"], ["modules", "vmlinuz"])
+        self.assertEqual(kgr.checks_text(d), "reboot: modules,vmlinuz; services: maps")
+
+    def test_old_detect_script(self):
+        d = kgr.parse_detect("REBOOT=0\nSERVICES=\n")
+        self.assertEqual(kgr.checks_text(d), "reboot: ?; services: ?")
+
+
 class Config(unittest.TestCase):
     def write(self, text):
         f = tempfile.NamedTemporaryFile("w", delete=False, suffix=".conf")
@@ -370,7 +381,9 @@ class DetectScript(unittest.TestCase):
     def test_runs_and_reports_all_keys(self):
         out = subprocess.run(["sh", DETECT], capture_output=True, text=True, timeout=120).stdout
         keys = {l.split("=", 1)[0] for l in out.splitlines() if "=" in l}
-        self.assertTrue({"REBOOT", "SERVICES", "SERVICES_SOURCE", "SYSTEMD_REEXEC", "UNMANAGED", "UPGRADING"} <= keys, out)
+        self.assertTrue({"REBOOT", "REBOOT_CHECKS", "SERVICES", "SERVICES_SOURCE", "SYSTEMD_REEXEC", "UNMANAGED", "UPGRADING"} <= keys, out)
+        checks = [l.split("=", 1)[1].split() for l in out.splitlines() if l.startswith("REBOOT_CHECKS=")][0]
+        self.assertIn("modules", checks)
 
 
 if __name__ == "__main__":

@@ -269,7 +269,7 @@ def load_detect_script():
 
 
 def parse_detect(text):
-    res = {"reboot": False, "reasons": [], "services": [], "source": "",
+    res = {"reboot": False, "reasons": [], "checks": [], "services": [], "source": "",
            "reexec": False, "unmanaged": [], "upgrading": ""}
     for line in text.splitlines():
         if "=" not in line:
@@ -279,6 +279,8 @@ def parse_detect(text):
             res["reboot"] = v.strip() == "1"
         elif k == "REBOOT_REASON":
             res["reasons"].append(v.strip())
+        elif k == "REBOOT_CHECKS":
+            res["checks"] = v.split()
         elif k == "SERVICES":
             res["services"] = v.split()
         elif k == "SERVICES_SOURCE":
@@ -581,6 +583,12 @@ def select(v, cfg, names, oses):
     return out, explicit
 
 
+def checks_text(det):
+    """Which checks the guest offers, e.g. "reboot: modules,vmlinuz; services: maps"."""
+    return (f"reboot: {','.join(det['checks']) or '?'}; "
+            f"services: {det['source'] or '?'}")
+
+
 def cmd_list(v, cfg, args):
     script = load_detect_script()
     names = args.vms or v.running()
@@ -597,6 +605,7 @@ def cmd_list(v, cfg, args):
                 need = describe(*plan(det, cfg))
                 if det["upgrading"]:
                     need += f", busy: {det['upgrading']}"
+                need += f"  [{checks_text(det)}]"
             except (Error, subprocess.TimeoutExpired) as e:
                 need = f"ERROR: {e}"
         print(f"{n:<24} {os_id or '-':<16} {hook:<6} {need}")
