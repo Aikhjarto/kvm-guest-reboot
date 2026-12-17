@@ -26,6 +26,11 @@ the VM.
   `user@*.service` itself is never restarted, that would end all of the user's
   processes. Hooks see these steps as the pseudo units `systemd-manager` and
   `user-manager@USER`.
+- **Cold restart** when the VM's QEMU process on the host (or a helper like
+  virtiofsd in the VM's machine scope) uses replaced program files or libraries,
+  e.g. after a QEMU or library update on the host: only a new QEMU process loads
+  them, so this is always `virsh shutdown` + `virsh start`, also with
+  `REBOOT_MODE=warm`. `HOST_QEMU=ignore` turns this check off.
 - `needrestart` and `unattended-upgrades` are not needed in the VMs: the kernel
   check and the `/proc/*/maps` scan work without them. If they are installed,
   their results are used in addition. `-l` shows which checks a VM offers.
@@ -172,7 +177,7 @@ some_check_in_python | $KVM_GUEST_REBOOT_EXEC -i "$KVM_GUEST_REBOOT_VM" -- pytho
 comments; every setting is optional. The installed file lists all settings
 with their defaults: which VMs (`VMS`, `EXCLUDE`), `HOOK_DIR`,
 `MISSING_HOOK` (`skip` or `allow`), `ACTIONS` (e.g. only `restart`),
-`REBOOT_MODE`, `SHUTDOWN_TIMEOUT`, `FORCE_OFF`, `BOOT_TIMEOUT`,
+`REBOOT_MODE`, `HOST_QEMU`, `SHUTDOWN_TIMEOUT`, `FORCE_OFF`, `BOOT_TIMEOUT`,
 `RETRY_INTERVAL`, `RETRY_DEADLINE`, `HOOK_TIMEOUT`, `EXEC_TIMEOUT`,
 `REBOOT_INSTEAD`, `NEVER_RESTART`, `RESTART_LAST`.
 

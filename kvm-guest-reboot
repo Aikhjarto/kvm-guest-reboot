@@ -16,6 +16,7 @@
 #            installed, else its own scan of /proc/*/maps)
 #   reexec:  PID 1 (systemctl daemon-reexec) and users' systemd --user managers
 #            (systemctl --user -M USER@ daemon-reexec) that use deleted files
+# On the host: the VM's QEMU process uses replaced files -> cold restart (HOST_QEMU).
 # A reboot wins; dbus (REBOOT_INSTEAD) needs a reboot, consoles and user
 # managers (NEVER_RESTART) are never restarted. A VM in which kvm-guest-update,
 # apt, dpkg or zypper is running counts as busy.
@@ -67,15 +68,21 @@ import syslog
 import time
 
 NAME = "kvm-guest-reboot"
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 CONFIG_FILE = f"/etc/{NAME}.conf"
 LOCK_FILE = f"/run/{NAME}.lock"
 LOG_BASE = f"/var/log/{NAME}"
 DETECT_PATHS = [
+    # next to the program first: a copy run from a git checkout uses its own script
+    # (an installed /usr/sbin/kvm-guest-reboot has none next to it)
+    os.path.join(os.path.dirname(os.path.realpath(__file__)), "guest-detect.sh"),
     f"/usr/lib/{NAME}/guest-detect.sh",
     f"/usr/local/lib/{NAME}/guest-detect.sh",
-    os.path.join(os.path.dirname(os.path.realpath(__file__)), "guest-detect.sh"),
 ]
+QEMU_RUN_DIR = "/run/libvirt/qemu"      # <vm>.pid of the QEMU process (system libvirtd)
+PROC = "/proc"
+CGROUP_ROOT = "/sys/fs/cgroup"
+REPLACED_RE = re.compile(r"^/(usr/)?(lib|lib32|lib64|libexec|bin|sbin)/\S* \(deleted\)$")
 
 DEFAULTS = {
     "VMS": "",                      # empty: all running VMs
@@ -84,6 +91,7 @@ DEFAULTS = {
     "MISSING_HOOK": "skip",         # skip | allow
     "ACTIONS": "reboot restart",    # which actions may be taken
     "REBOOT_MODE": "cold",          # cold: shutdown + start | warm: virsh reboot
+    "HOST_QEMU": "reboot",          # QEMU on the host uses replaced files: reboot (cold) | ignore
     "SHUTDOWN_TIMEOUT": "300",
     "FORCE_OFF": "no",              # destroy the VM if the shutdown times out
     "BOOT_TIMEOUT": "600",
@@ -163,6 +171,8 @@ def read_config(path):
         cfg_int(cfg, key)
     if cfg["REBOOT_MODE"] not in ("cold", "warm"):
         raise Error("REBOOT_MODE must be cold or warm")
+    if cfg["HOST_QEMU"] not in ("reboot", "ignore"):
+        raise Error("HOST_QEMU must be reboot or ignore")
     if cfg["MISSING_HOOK"] not in ("skip", "allow"):
         raise Error("MISSING_HOOK must be skip or allow")
     return cfg
@@ -274,7 +284,7 @@ def load_detect_script():
 
 def parse_detect(text):
     res = {"reboot": False, "reasons": [], "checks": [], "services": [], "source": "",
-           "reexec": False, "user_reexec": [], "unmanaged": [], "upgrading": ""}
+           "reexec": False, "user_reexec": [], "unmanaged": [], "upgrading": "", "cold": False}
     for line in text.splitlines():
         if "=" not in line:
             continue
@@ -413,9 +423,13 @@ def wait_booted(v, vm, cfg, log):
     return f"system {state}" + (f", failed units: {units}" if units else "")
 
 
-def do_reboot(v, vm, cfg, log):
-    mode = cfg["REBOOT_MODE"]
+def do_reboot(v, vm, cfg, log, cold=False):
+    """cold=True: a new QEMU process is needed (HOST_QEMU), REBOOT_MODE=warm is not enough."""
+    mode = "cold" if cold else cfg["REBOOT_MODE"]
     if mode == "cold" and not v.persistent(vm):
+        if cold:
+            raise Error("transient VM: a new QEMU process needs shutdown and start, "
+                        "which would remove the VM; restart it by hand")
         log("transient VM: virsh reboot instead of shutdown and start")
         mode = "warm"
     if mode == "warm":
@@ -499,6 +513,47 @@ class VM:
         self.result = ""
 
 
+def host_replaced(vm):
+    """Replaced (deleted) program files and libraries that the VM's processes on the
+    host use: QEMU and its helpers (virtiofsd, ...) in the VM's machine scope.
+    Only a new QEMU process loads the new files: virsh shutdown + start.
+    None if the QEMU process cannot be inspected."""
+    try:
+        with open(os.path.join(QEMU_RUN_DIR, f"{vm}.pid")) as f:
+            qpid = int(f.read().strip())
+        with open(os.path.join(PROC, str(qpid), "cgroup")) as f:
+            cg = next((l[3:].strip() for l in f if l.startswith("0::")), "")
+    except (OSError, ValueError):
+        return None
+    pids = {qpid}
+    if cg.startswith("/machine.slice/"):
+        scope = os.path.join(CGROUP_ROOT, cg.lstrip("/").split("/libvirt/")[0])
+        for dirpath, _, files in os.walk(scope):
+            if "cgroup.procs" in files:
+                try:
+                    with open(os.path.join(dirpath, "cgroup.procs")) as f:
+                        pids.update(int(x) for x in f.read().split())
+                except (OSError, ValueError):
+                    pass
+    found = set()
+    readable = False
+    for pid in sorted(pids):
+        d = os.path.join(PROC, str(pid))
+        try:
+            exe = os.readlink(os.path.join(d, "exe"))
+            if exe.endswith(" (deleted)"):
+                found.add(os.path.basename(exe[:-len(" (deleted)")]))
+            with open(os.path.join(d, "maps")) as f:
+                for line in f:
+                    parts = line.rstrip("\n").split(None, 5)
+                    if len(parts) == 6 and REPLACED_RE.match(parts[5]):
+                        found.add(os.path.basename(parts[5][:-len(" (deleted)")]))
+            readable = True
+        except OSError:
+            continue
+    return sorted(found) if readable else None
+
+
 def detect(v, vm, script, cfg):
     if not v.agent_ping(vm):
         raise Error("no guest agent")
@@ -506,7 +561,17 @@ def detect(v, vm, script, cfg):
                                   timeout=cfg_int(cfg, "EXEC_TIMEOUT"))
     if code != 0 or "REBOOT=" not in out:
         raise Error(f"detection, exit code {code}: {err.strip() or out.strip()}")
-    return out, parse_detect(out)
+    det = parse_detect(out)
+    if cfg["HOST_QEMU"] != "ignore":
+        files = host_replaced(vm)
+        if files is not None:
+            det["checks"].append("host-qemu")
+        if files:
+            det["cold"] = True
+            det["reboot"] = True
+            det["reasons"].append("QEMU on the host uses replaced files (" + " ".join(files) + "), cold restart")
+            out += "HOST_QEMU_REPLACED=" + " ".join(files) + "\n"
+    return out, det
 
 
 def handle(v, g, cfg, script, args, log):
@@ -554,7 +619,7 @@ def handle(v, g, cfg, script, args, log):
             g.status, g.result = "refused", f"{describe(action, items)}, SKIPPED: the pre hook failed: {out}"
             return
     if action == "reboot":
-        problem = do_reboot(v, vm, cfg, log)
+        problem = do_reboot(v, vm, cfg, log, cold=det["cold"])
     else:
         problem = do_restart(v, vm, items, cfg, log)
     post = ""

@@ -185,6 +185,73 @@ class Checks(unittest.TestCase):
         self.assertEqual(kgr.checks_text(d), "reboot: ?; services: ?")
 
 
+class HostQemu(unittest.TestCase):
+    """host_replaced() against a fake /run/libvirt/qemu, /proc and cgroup tree."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = self.tmp.name
+        self.run_dir, self.proc, self.cg = (os.path.join(t, x) for x in ("run", "proc", "cg"))
+        os.makedirs(self.run_dir)
+        scope = "machine.slice/machine-qemu\\x2d1\\x2dvm1.scope"
+        for pid, comm, maps, exe in [
+            (100, "qemu", ["/usr/bin/qemu-system-x86_64", "/usr/lib64/libqat.so.4.3.0 (deleted)",
+                           "/memfd:memory-backend-memfd (deleted)", "/dev/zero (deleted)"], "/usr/bin/qemu-system-x86_64"),
+            (101, "virtiofsd", ["/usr/libexec/virtiofsd (deleted)"], "/usr/libexec/virtiofsd (deleted)"),
+        ]:
+            d = os.path.join(self.proc, str(pid))
+            os.makedirs(d)
+            with open(os.path.join(d, "cgroup"), "w") as f:
+                f.write(f"0::/{scope}/libvirt/emulator\n")
+            with open(os.path.join(d, "maps"), "w") as f:
+                for m in maps:
+                    f.write(f"7f00-7f01 r-xp 00000000 00:1f 123 {m}\n")
+            os.symlink(exe, os.path.join(d, "exe"))
+        emu = os.path.join(self.cg, scope, "libvirt", "emulator")
+        os.makedirs(emu)
+        with open(os.path.join(emu, "cgroup.procs"), "w") as f:
+            f.write("100\n101\n")
+        with open(os.path.join(self.run_dir, "vm1.pid"), "w") as f:
+            f.write("100\n")
+        for k, val in (("QEMU_RUN_DIR", self.run_dir), ("PROC", self.proc), ("CGROUP_ROOT", self.cg)):
+            self.addCleanup(setattr, kgr, k, getattr(kgr, k))
+            setattr(kgr, k, val)
+
+    def test_replaced_files(self):
+        self.assertEqual(kgr.host_replaced("vm1"), ["libqat.so.4.3.0", "virtiofsd"])
+
+    def test_unknown_vm(self):
+        self.assertIsNone(kgr.host_replaced("nope"))
+
+    def test_detect_forces_cold_reboot(self):
+        class V(FakeVirsh):
+            pass
+        v = V([detect_text()])
+        cfg = dict(kgr.DEFAULTS)
+        _, det = kgr.detect(v, "vm1", "script", cfg)
+        self.assertTrue(det["cold"])
+        self.assertIn("host-qemu", det["checks"])
+        action, reasons = kgr.plan(det, cfg)
+        self.assertEqual(action, "reboot")
+        self.assertIn("libqat.so.4.3.0", reasons[0])
+        _, det = kgr.detect(V([detect_text()]), "vm1", "script", dict(cfg, HOST_QEMU="ignore"))
+        self.assertFalse(det["cold"])
+        self.assertEqual(kgr.plan(det, cfg), ("none", []))
+
+    def test_cold_even_when_warm(self):
+        v = FakeVirsh([])
+        kgr.do_reboot(v, "vm1", dict(kgr.DEFAULTS, REBOOT_MODE="warm", SHUTDOWN_TIMEOUT="5"), LOG, cold=True)
+        self.assertIn(("shutdown", "vm1"), v.calls)
+        self.assertIn(("start", "vm1"), v.calls)
+        self.assertNotIn(("reboot", "vm1"), v.calls)
+
+    def test_cold_transient_refused(self):
+        v = FakeVirsh([], persistent=False)
+        with self.assertRaises(kgr.Error):
+            kgr.do_reboot(v, "vm1", dict(kgr.DEFAULTS), LOG, cold=True)
+
+
 class Config(unittest.TestCase):
     def write(self, text):
         f = tempfile.NamedTemporaryFile("w", delete=False, suffix=".conf")
