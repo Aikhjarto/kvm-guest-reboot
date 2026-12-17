@@ -14,6 +14,8 @@
 #   SERVICES=<unit> <unit> ...    (services to restart; may be empty)
 #   SERVICES_SOURCE=needrestart|zypper|needs-restarting|maps
 #   SYSTEMD_REEXEC=0|1            (PID 1 uses deleted files)
+#   USER_REEXEC=<user> ...        (users whose systemd --user manager uses deleted
+#                                  files: systemctl --user -M <user>@ daemon-reexec)
 #   UNMANAGED=<pid>:<comm> ...    (processes outside system services, e.g.
 #                                  user sessions; informational only)
 #   UPGRADING=<text>              (a package upgrade is running: kvm-guest-update,
@@ -94,6 +96,7 @@ done
 services=""
 source=""
 reexec=0
+user_reexec=""
 unmanaged=""
 
 if command -v needrestart >/dev/null 2>&1; then
@@ -132,6 +135,15 @@ for d in /proc/[0-9]*; do
         reexec=1
         continue
     fi
+    # a user's service manager (systemd --user in user@UID.service/init.scope):
+    # re-executed like PID 1, a restart of user@UID.service would end all of
+    # the user's processes (also for lingering users without a login)
+    uid=$(sed -n 's#^[0-9]*:[^:]*:/user\.slice/user-[0-9]*\.slice/user@\([0-9]*\)\.service/init\.scope$#\1#p' "$d/cgroup" 2>/dev/null | head -n 1)
+    if [ -n "$uid" ] && [ "$(cat "$d/comm" 2>/dev/null)" = systemd ]; then
+        u=$(id -nu "$uid" 2>/dev/null) || u=$uid
+        user_reexec="$user_reexec $u"
+        continue
+    fi
     unit=$(sed -n 's#^0::/system\.slice/\(.*/\)\{0,1\}\([^/]*\.service\)\(/.*\)\{0,1\}$#\2#p' "$d/cgroup" 2>/dev/null | head -n 1)
     if [ -z "$unit" ]; then
         # cgroup v1 fallback: name=systemd hierarchy
@@ -150,6 +162,7 @@ if [ "$source" = maps ]; then
 fi
 
 services=$(printf '%s\n' $services | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ *$//')
+user_reexec=$(printf '%s\n' $user_reexec | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ *$//')
 unmanaged=$(printf '%s\n' $unmanaged | sed '/^$/d' | sort -u -t: -k2 | tr '\n' ' ' | sed 's/ *$//')
 
 # --- a package upgrade in progress (the VM counts as busy) ---------------------
@@ -174,6 +187,7 @@ echo "REBOOT_CHECKS=${checks# }"
 echo "SERVICES=$services"
 echo "SERVICES_SOURCE=$source"
 echo "SYSTEMD_REEXEC=$reexec"
+echo "USER_REEXEC=$user_reexec"
 echo "UNMANAGED=$unmanaged"
 echo "UPGRADING=$upgrading"
 exit 0

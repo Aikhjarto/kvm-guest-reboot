@@ -21,6 +21,11 @@ the VM.
   `/proc/*/maps` is scanned and the processes are mapped to their systemd
   services through their cgroups. When `systemd` itself (PID 1) uses deleted
   files: `systemctl daemon-reexec`.
+- When a user's service manager (`systemd --user`, also of lingering users
+  without a login) uses deleted files: `systemctl --user -M USER@ daemon-reexec`.
+  `user@*.service` itself is never restarted, that would end all of the user's
+  processes. Hooks see these steps as the pseudo units `systemd-manager` and
+  `user-manager@USER`.
 - `needrestart` and `unattended-upgrades` are not needed in the VMs: the kernel
   check and the `/proc/*/maps` scan work without them. If they are installed,
   their results are used in addition. `-l` shows which checks a VM offers.

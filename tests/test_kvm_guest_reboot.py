@@ -155,6 +155,24 @@ class ParseAndPlan(unittest.TestCase):
         d = kgr.parse_detect(detect_text(False, [], [], True))
         self.assertEqual(kgr.plan(d, self.cfg), ("restart", ["systemd-manager"]))
 
+    def test_user_reexec(self):
+        d = kgr.parse_detect(detect_text(False, [], ["cron.service"], True) + "USER_REEXEC=nagios thomas\n")
+        self.assertEqual(d["user_reexec"], ["nagios", "thomas"])
+        self.assertEqual(kgr.plan(d, self.cfg),
+                         ("restart", ["systemd-manager", "user-manager@nagios", "user-manager@thomas", "cron.service"]))
+        d = kgr.parse_detect(detect_text() + "USER_REEXEC=nagios\n")
+        self.assertEqual(kgr.plan(d, self.cfg), ("restart", ["user-manager@nagios"]))
+
+    def test_user_reexec_execution(self):
+        v = FakeVirsh([])
+        problem = kgr.do_restart(v, "g1", ["systemd-manager", "user-manager@nagios", "user-manager@x;y",
+                                           "cron.service"], self.cfg, LOG)
+        execs = [c[1:] for c in v.calls if c[0] == "exec"]
+        self.assertEqual(execs[0], ("systemctl", "daemon-reexec"))
+        self.assertEqual(execs[1], ("systemctl", "--user", "-M", "nagios@", "daemon-reexec"))
+        self.assertEqual(execs[2], ("systemctl", "restart", "--", "cron.service"))
+        self.assertIn("bad user name", problem)
+
 
 class Checks(unittest.TestCase):
     def test_parse_and_text(self):
@@ -381,7 +399,8 @@ class DetectScript(unittest.TestCase):
     def test_runs_and_reports_all_keys(self):
         out = subprocess.run(["sh", DETECT], capture_output=True, text=True, timeout=120).stdout
         keys = {l.split("=", 1)[0] for l in out.splitlines() if "=" in l}
-        self.assertTrue({"REBOOT", "REBOOT_CHECKS", "SERVICES", "SERVICES_SOURCE", "SYSTEMD_REEXEC", "UNMANAGED", "UPGRADING"} <= keys, out)
+        self.assertTrue({"REBOOT", "REBOOT_CHECKS", "SERVICES", "SERVICES_SOURCE", "SYSTEMD_REEXEC", "USER_REEXEC",
+                         "UNMANAGED", "UPGRADING"} <= keys, out)
         checks = [l.split("=", 1)[1].split() for l in out.splitlines() if l.startswith("REBOOT_CHECKS=")][0]
         self.assertIn("modules", checks)
 

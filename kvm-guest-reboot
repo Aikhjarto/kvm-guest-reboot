@@ -14,6 +14,8 @@
 #   restart: services that still use deleted (updated) program files or
 #            libraries (needrestart, zypper ps or needs-restarting if
 #            installed, else its own scan of /proc/*/maps)
+#   reexec:  PID 1 (systemctl daemon-reexec) and users' systemd --user managers
+#            (systemctl --user -M USER@ daemon-reexec) that use deleted files
 # A reboot wins; dbus (REBOOT_INSTEAD) needs a reboot, consoles and user
 # managers (NEVER_RESTART) are never restarted. A VM in which kvm-guest-update,
 # apt, dpkg or zypper is running counts as busy.
@@ -56,6 +58,7 @@ import fcntl
 import fnmatch
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -64,7 +67,7 @@ import syslog
 import time
 
 NAME = "kvm-guest-reboot"
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 CONFIG_FILE = f"/etc/{NAME}.conf"
 LOCK_FILE = f"/run/{NAME}.lock"
 LOG_BASE = f"/var/log/{NAME}"
@@ -94,6 +97,7 @@ DEFAULTS = {
     "RESTART_LAST": "qemu-guest-agent.service",
 }
 
+USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 EX_TEMPFAIL = 75  # hook: busy, try again later
 
 
@@ -270,7 +274,7 @@ def load_detect_script():
 
 def parse_detect(text):
     res = {"reboot": False, "reasons": [], "checks": [], "services": [], "source": "",
-           "reexec": False, "unmanaged": [], "upgrading": ""}
+           "reexec": False, "user_reexec": [], "unmanaged": [], "upgrading": ""}
     for line in text.splitlines():
         if "=" not in line:
             continue
@@ -287,6 +291,8 @@ def parse_detect(text):
             res["source"] = v.strip()
         elif k == "SYSTEMD_REEXEC":
             res["reexec"] = v.strip() == "1"
+        elif k == "USER_REEXEC":
+            res["user_reexec"] = v.split()
         elif k == "UNMANAGED":
             res["unmanaged"] = v.split()
         elif k == "UPGRADING":
@@ -311,9 +317,11 @@ def plan(det, cfg):
             services.append(u)
     if det["reboot"] or reasons:
         return "reboot", reasons
-    if services or det["reexec"]:
+    if services or det["reexec"] or det["user_reexec"]:
         last = cfg["RESTART_LAST"].split()
         services.sort(key=lambda u: (match_any(u, last), u))
+        # pseudo units, done first: re-execute PID 1 and the users' service managers
+        services[:0] = [f"user-manager@{u}" for u in det["user_reexec"]]
         if det["reexec"]:
             services.insert(0, "systemd-manager")
         return "restart", services
@@ -445,6 +453,16 @@ def do_restart(v, vm, units, cfg, log):
         code, _, err = v.guest_exec(vm, ["systemctl", "daemon-reexec"], timeout=timeout)
         if code != 0:
             problems.append(f"daemon-reexec: {err.strip()}")
+    while units and units[0].startswith("user-manager@"):
+        user = units.pop(0).split("@", 1)[1]
+        if not USER_RE.match(user):
+            problems.append(f"user manager: bad user name {user!r}")
+            continue
+        log(f"systemctl --user -M {user}@ daemon-reexec")
+        code, _, err = v.guest_exec(vm, ["systemctl", "--user", "-M", f"{user}@", "daemon-reexec"],
+                                    timeout=timeout)
+        if code != 0:
+            problems.append(f"daemon-reexec of {user}'s user manager: {err.strip()}")
     last = cfg["RESTART_LAST"].split()
     now = [u for u in units if not match_any(u, last)]
     later = [u for u in units if match_any(u, last)]
