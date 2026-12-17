@@ -64,7 +64,7 @@ import syslog
 import time
 
 NAME = "kvm-guest-reboot"
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 CONFIG_FILE = f"/etc/{NAME}.conf"
 LOCK_FILE = f"/run/{NAME}.lock"
 LOG_BASE = f"/var/log/{NAME}"
