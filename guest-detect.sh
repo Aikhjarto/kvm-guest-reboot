@@ -58,6 +58,25 @@ if [ ! -d "/lib/modules/$kver" ] && [ ! -d "/usr/lib/modules/$kver" ]; then
     add_reason "modules of the running kernel $kver were removed"
 fi
 
+# any distribution: the default kernel is not the running one. The kernel packages
+# point /vmlinuz (Debian) or /boot/vmlinuz (openSUSE: .../modules/<version>/vmlinuz)
+# at the kernel the next boot uses; plain Debian has no /run/reboot-required for a
+# kernel update unless unattended-upgrades or needrestart is installed.
+for l in /boot/vmlinuz /vmlinuz; do
+    [ -L "$l" ] || continue
+    t=$(readlink -f "$l")
+    [ -f "$t" ] || break
+    case "${t##*/}" in
+        vmlinuz) dver=${t%/vmlinuz}; dver=${dver##*/} ;;
+        vmlinuz-*) dver=${t##*/vmlinuz-} ;;
+        *) dver="" ;;
+    esac
+    if [ -n "$dver" ] && [ "$dver" != "$kver" ]; then
+        add_reason "default kernel $dver is not the running kernel $kver"
+    fi
+    break
+done
+
 # --- services -----------------------------------------------------------------
 
 services=""

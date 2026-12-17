@@ -12,8 +12,9 @@ the VM.
 
 - **Reboot** if `/run/reboot-required` exists (Debian, Ubuntu),
   `zypper needs-rebooting` says so (openSUSE, SLES), `needs-restarting -r`
-  says so (RHEL, Fedora), `needrestart` reports a newer kernel, or the
-  modules of the running kernel were removed.
+  says so (RHEL, Fedora), `needrestart` reports a newer kernel, the
+  default kernel (`/vmlinuz` or `/boot/vmlinuz`) is not the running one, or
+  the modules of the running kernel were removed.
 - **Restart only the services** that still use deleted program files or
   libraries (replaced by an update). With `needrestart`, `zypper ps` or
   `needs-restarting -s` in the VM their list is used; otherwise the VM's

@@ -9,7 +9,8 @@
 #
 # For each VM, a detection script runs in the VM (guest-detect.sh):
 #   reboot:  /run/reboot-required, zypper needs-rebooting, needs-restarting -r,
-#            needrestart (newer kernel), or the running kernel's modules removed
+#            needrestart (newer kernel), default kernel (/vmlinuz, /boot/vmlinuz) is not
+#            the running one, or the running kernel's modules removed
 #   restart: services that still use deleted (updated) program files or
 #            libraries (needrestart, zypper ps or needs-restarting if
 #            installed, else its own scan of /proc/*/maps)
