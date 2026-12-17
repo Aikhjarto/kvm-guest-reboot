@@ -54,6 +54,9 @@ class FakeVirsh:
     def agent_ping(self, dom):
         return True
 
+    def xml(self, dom, inactive=False):
+        return (self.stored_xml if inactive else self.live_xml) if hasattr(self, "live_xml") else "<domain/>"
+
     def run(self, *args, **kw):
         self.calls.append(args)
         if args[0] == "shutdown":
@@ -250,6 +253,51 @@ class HostQemu(unittest.TestCase):
         v = FakeVirsh([], persistent=False)
         with self.assertRaises(kgr.Error):
             kgr.do_reboot(v, "vm1", dict(kgr.DEFAULTS), LOG, cold=True)
+
+
+def domain_xml(memory=4194304, memfd=False, cpu="<cpu mode='host-passthrough'/>", disks=("vda",), live=False):
+    """A small domain XML; live=True adds the runtime details of `virsh dumpxml` of a running VM."""
+    index = " index='1'" if live else ""
+    alias = "<alias name='virtio-disk0'/>" if live else ""
+    disk = "".join("<disk type='file' device='disk'><source file='/img/%s.qcow2'%s/>"
+                   "<target dev='%s' bus='virtio'/>%s</disk>" % (d, index, d, alias) for d in disks)
+    run = " id='5'" if live else ""
+    vnet = "<target dev='vnet3'/>" if live else ""
+    tty = "<console type='pty' tty='/dev/pts/3'><source path='/dev/pts/3'/></console>" if live else "<console type='pty'/>"
+    backing = "<memoryBacking><source type='memfd'/><access mode='shared'/></memoryBacking>" if memfd else ""
+    return ("<domain type='kvm'%s><name>vm1</name><memory unit='KiB'>%d</memory>%s"
+            "<vcpu placement='static'>2</vcpu><os><type arch='x86_64' machine='pc-q35-10.0'>hvm</type></os>"
+            "<features><acpi/><apic/></features>%s<devices><emulator>/usr/bin/qemu-system-x86_64</emulator>"
+            "%s<interface type='bridge'><mac address='52:54:00:00:00:01'/><source bridge='br0'/>"
+            "%s<model type='virtio'/></interface>%s<memballoon model='virtio'/></devices></domain>"
+            % (run, memory, backing, cpu, disk, vnet, tty))
+
+
+class PendingConfig(unittest.TestCase):
+    def test_runtime_details_ignored(self):
+        self.assertEqual(kgr.pending_config(domain_xml(live=True), domain_xml()), [])
+
+    def test_host_model_expansion_ignored(self):
+        live = domain_xml(live=True, cpu="<cpu mode='custom' match='exact'><model>Skylake-Client-IBRS</model></cpu>")
+        self.assertEqual(kgr.pending_config(live, domain_xml(cpu="<cpu mode='host-model'/>")), [])
+
+    def test_changes_found(self):
+        diff = kgr.pending_config(domain_xml(live=True), domain_xml(memory=6291456, memfd=True, disks=("vda", "vdb")))
+        self.assertIn("memory 4194304 KiB -> 6291456 KiB", diff)
+        self.assertIn("memory backing - -> access mode=shared source type=memfd", diff)
+        self.assertIn("+disk vdb /img/vdb.qcow2", diff)
+
+    def test_detect_forces_cold_reboot(self):
+        v = FakeVirsh([detect_text()])
+        v.live_xml, v.stored_xml = domain_xml(live=True), domain_xml(memfd=True)
+        _, det = kgr.detect(v, "vm-without-qemu-pid", "script", dict(kgr.DEFAULTS))
+        self.assertTrue(det["cold"])
+        self.assertIn("config", det["checks"])
+        self.assertEqual(kgr.plan(det, dict(kgr.DEFAULTS))[0], "reboot")
+        v = FakeVirsh([detect_text()])
+        v.live_xml, v.stored_xml = domain_xml(live=True), domain_xml(memfd=True)
+        _, det = kgr.detect(v, "vm-without-qemu-pid", "script", dict(kgr.DEFAULTS, PENDING_CONFIG="ignore"))
+        self.assertFalse(det["cold"])
 
 
 class Config(unittest.TestCase):
