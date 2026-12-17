@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -358,6 +359,51 @@ class PendingConfig(unittest.TestCase):
         v.live_xml, v.stored_xml = domain_xml(live=True), domain_xml(memfd=True)
         _, det = kgr.detect(v, "vm-without-qemu-pid", "script", dict(kgr.DEFAULTS, PENDING_CONFIG="ignore"))
         self.assertFalse(det["cold"])
+
+
+class HostFirmware(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = self.tmp.name
+        self.fw = os.path.join(t, "qemu")
+        os.makedirs(self.fw)
+        for n in ("bios-256k.bin", "efi-virtio.rom", "vgabios-virtio.bin", "ovmf-code.bin"):
+            open(os.path.join(self.fw, n), "w").close()
+        self.run_dir, self.proc = os.path.join(t, "run"), os.path.join(t, "proc")
+        os.makedirs(self.run_dir)
+        os.makedirs(os.path.join(self.proc, "100"))
+        with open(os.path.join(self.run_dir, "vm1.pid"), "w") as f:
+            f.write("100\n")
+        for k, val in (("QEMU_RUN_DIR", self.run_dir), ("PROC", self.proc), ("FIRMWARE_DIRS", [self.fw])):
+            self.addCleanup(setattr, kgr, k, getattr(kgr, k))
+            setattr(kgr, k, val)
+
+    def started(self, btime):
+        """QEMU (pid 100) started 1 s after the given boot time."""
+        tck = os.sysconf("SC_CLK_TCK")
+        with open(os.path.join(self.proc, "stat"), "w") as f:
+            f.write(f"cpu 1 2 3\nbtime {btime}\n")
+        with open(os.path.join(self.proc, "100", "stat"), "w") as f:
+            f.write("100 (qemu-system-x86) S " + " ".join(["0"] * 18) + f" {tck} 0 0\n")
+
+    def test_files_bios_vm(self):
+        live = domain_xml(live=True).replace("</devices>", "<video><model type='virtio'/></video></devices>")
+        self.assertEqual([os.path.basename(p) for p in kgr.firmware_files(live)],
+                         ["bios-256k.bin", "efi-virtio.rom", "vgabios-virtio.bin"])
+
+    def test_files_uefi_vm(self):
+        loader = os.path.join(self.fw, "ovmf-code.bin")
+        live = domain_xml(live=True).replace("</os>", f"<loader readonly='yes' type='pflash'>{loader}</loader></os>")
+        self.assertEqual(kgr.firmware_files(live)[0], loader)
+        self.assertNotIn("bios-256k.bin", " ".join(kgr.firmware_files(live)))
+
+    def test_changed_after_start(self):
+        self.started(0)                       # started in 1970: every file is newer
+        self.assertEqual(len(kgr.firmware_changed("vm1", domain_xml(live=True))), 2)
+        self.started(int(time.time()) + 3600)  # started in the future: nothing changed since
+        self.assertEqual(kgr.firmware_changed("vm1", domain_xml(live=True)), [])
+        self.assertIsNone(kgr.firmware_changed("unknown", domain_xml(live=True)))
 
 
 class Config(unittest.TestCase):

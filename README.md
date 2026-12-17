@@ -39,6 +39,12 @@ the VM.
   model libvirt expands from `host-model`) are ignored. A device that was only
   added to the running VM (`--live`) counts too: the restart removes it.
   `PENDING_CONFIG=ignore` turns this check off.
+- **Cold restart** when firmware that QEMU read at the VM's start was replaced
+  on the host afterwards: the UEFI loader (OVMF) or SeaBIOS, and the option ROMs
+  of the network cards and graphics (`efi-*.rom`, `vgabios-*.bin`). QEMU does
+  not keep these files open, so the inode change time of each file is compared
+  with the start time of the QEMU process. `HOST_FIRMWARE=ignore` turns this
+  check off.
 - **No reboot** when the VM may not boot afterwards: the initramfs of the
   kernel the next boot uses is missing or empty, its modules are missing,
   `/boot` has less than 16 MiB free (a new initramfs may be cut off), or
@@ -193,7 +199,7 @@ some_check_in_python | $KVM_GUEST_REBOOT_EXEC -i "$KVM_GUEST_REBOOT_VM" -- pytho
 comments; every setting is optional. The installed file lists all settings
 with their defaults: which VMs (`VMS`, `EXCLUDE`), `HOOK_DIR`,
 `MISSING_HOOK` (`skip` or `allow`), `ACTIONS` (e.g. only `restart`),
-`REBOOT_MODE`, `HOST_QEMU`, `PENDING_CONFIG`, `BOOT_CHECK`, `SHUTDOWN_TIMEOUT`, `FORCE_OFF`, `BOOT_TIMEOUT`,
+`REBOOT_MODE`, `HOST_QEMU`, `PENDING_CONFIG`, `HOST_FIRMWARE`, `BOOT_CHECK`, `SHUTDOWN_TIMEOUT`, `FORCE_OFF`, `BOOT_TIMEOUT`,
 `RETRY_INTERVAL`, `RETRY_DEADLINE`, `HOOK_TIMEOUT`, `EXEC_TIMEOUT`,
 `REBOOT_INSTEAD`, `NEVER_RESTART`, `RESTART_LAST`.
 

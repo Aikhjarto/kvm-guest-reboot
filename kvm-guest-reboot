@@ -16,8 +16,9 @@
 #            installed, else its own scan of /proc/*/maps)
 #   reexec:  PID 1 (systemctl daemon-reexec) and users' systemd --user managers
 #            (systemctl --user -M USER@ daemon-reexec) that use deleted files
-# On the host: the VM's QEMU process uses replaced files (HOST_QEMU) or the stored
-# definition differs from the running one (PENDING_CONFIG) -> cold restart.
+# On the host: the VM's QEMU process uses replaced files (HOST_QEMU), the stored
+# definition differs from the running one (PENDING_CONFIG) or its firmware was
+# replaced after its start (HOST_FIRMWARE) -> cold restart.
 # No reboot if the VM may not boot afterwards (BOOT_CHECK: initramfs, modules,
 # /boot full, dpkg --audit). Failed units are compared before and after: only
 # new ones count as a failure.
@@ -88,6 +89,10 @@ DETECT_PATHS = [
 QEMU_RUN_DIR = "/run/libvirt/qemu"      # <vm>.pid of the QEMU process (system libvirtd)
 PROC = "/proc"
 CGROUP_ROOT = "/sys/fs/cgroup"
+FIRMWARE_DIRS = ["/usr/share/qemu", "/usr/share/seabios", "/usr/lib/ipxe/qemu"]
+VGA_ROMS = {"virtio": "vgabios-virtio.bin", "vga": "vgabios-stdvga.bin", "qxl": "vgabios-qxl.bin",
+            "cirrus": "vgabios-cirrus.bin", "bochs": "vgabios-bochs-display.bin",
+            "ramfb": "vgabios-ramfb.bin", "vmvga": "vgabios-vmware.bin"}
 REPLACED_RE = re.compile(r"^/(usr/)?(lib|lib32|lib64|libexec|bin|sbin)/\S* \(deleted\)$")
 
 DEFAULTS = {
@@ -99,6 +104,7 @@ DEFAULTS = {
     "REBOOT_MODE": "cold",          # cold: shutdown + start | warm: virsh reboot
     "HOST_QEMU": "reboot",          # QEMU on the host uses replaced files: reboot (cold) | ignore
     "PENDING_CONFIG": "reboot",     # stored definition differs from the running one: reboot (cold) | ignore
+    "HOST_FIRMWARE": "reboot",      # firmware/ROM files changed after the VM started: reboot (cold) | ignore
     "BOOT_CHECK": "refuse",         # the VM may not boot (initramfs, /boot, dpkg): refuse | ignore
     "SHUTDOWN_TIMEOUT": "300",
     "FORCE_OFF": "no",              # destroy the VM if the shutdown times out
@@ -179,7 +185,7 @@ def read_config(path):
         cfg_int(cfg, key)
     if cfg["REBOOT_MODE"] not in ("cold", "warm"):
         raise Error("REBOOT_MODE must be cold or warm")
-    for key in ("HOST_QEMU", "PENDING_CONFIG"):
+    for key in ("HOST_QEMU", "PENDING_CONFIG", "HOST_FIRMWARE"):
         if cfg[key] not in ("reboot", "ignore"):
             raise Error(f"{key} must be reboot or ignore")
     if cfg["BOOT_CHECK"] not in ("refuse", "ignore"):
@@ -653,6 +659,65 @@ def pending_config(live, stored):
     return out
 
 
+def firmware_files(live):
+    """The firmware and option ROM files QEMU read when it started the VM (live XML):
+    the UEFI loader or SeaBIOS, the ROMs of the network cards and graphics."""
+    root = ET.fromstring(live)
+    names, paths = [], []
+    loader = root.find("os/loader")
+    if loader is not None and (loader.text or "").strip():
+        paths.append(loader.text.strip())
+    elif root.find("os").get("firmware", "") != "efi":
+        names.append("bios-256k.bin")
+    for d in root.iter("interface"):
+        rom = d.find("rom")
+        model = d.find("model")
+        if (rom is None or rom.get("enabled") != "no") and model is not None and model.get("type"):
+            names.append(f"efi-{model.get('type')}.rom")
+    for d in root.iter("video"):
+        model = d.find("model")
+        if model is not None and model.get("type") in VGA_ROMS:
+            names.append(VGA_ROMS[model.get("type")])
+    for n in names:
+        found = next((os.path.join(d, n) for d in FIRMWARE_DIRS if os.path.exists(os.path.join(d, n))), None)
+        if found:
+            paths.append(found)
+    return paths
+
+
+def process_start(pid):
+    """Start time of a process (epoch seconds), None if unknown."""
+    try:
+        with open(os.path.join(PROC, str(pid), "stat")) as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open(os.path.join(PROC, "stat")) as f:
+            btime = next(int(l.split()[1]) for l in f if l.startswith("btime "))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    return btime + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def firmware_changed(vm, live):
+    """Firmware/ROM files that were replaced (inode change time) after the VM's QEMU
+    process started; QEMU reads them only at its start. None if unknown."""
+    try:
+        with open(os.path.join(QEMU_RUN_DIR, f"{vm}.pid")) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    start = process_start(pid)
+    if start is None:
+        return None
+    changed = []
+    for path in firmware_files(live):
+        try:
+            if os.stat(os.path.realpath(path)).st_ctime > start:
+                changed.append(path)
+        except OSError:
+            changed.append(path + " (missing)")
+    return changed
+
+
 def detect(v, vm, script, cfg):
     if not v.agent_ping(vm):
         raise Error("no guest agent")
@@ -670,9 +735,28 @@ def detect(v, vm, script, cfg):
             det["reboot"] = True
             det["reasons"].append("QEMU on the host uses replaced files (" + " ".join(files) + "), cold restart")
             out += "HOST_QEMU_REPLACED=" + " ".join(files) + "\n"
-    if cfg["PENDING_CONFIG"] != "ignore" and v.persistent(vm):
+    live = None
+    if cfg["PENDING_CONFIG"] != "ignore" or cfg["HOST_FIRMWARE"] != "ignore":
         try:
-            diff = pending_config(v.xml(vm), v.xml(vm, inactive=True))
+            live = v.xml(vm)
+        except (Error, subprocess.TimeoutExpired):
+            live = None
+    if cfg["HOST_FIRMWARE"] != "ignore" and live:
+        try:
+            changed = firmware_changed(vm, live)
+        except ET.ParseError:
+            changed = None
+        if changed is not None:
+            det["checks"].append("firmware")
+        if changed:
+            det["cold"] = True
+            det["reboot"] = True
+            det["reasons"].append("firmware updated on the host after the VM started ("
+                                  + " ".join(os.path.basename(c) for c in changed) + "), cold restart")
+            out += "HOST_FIRMWARE_CHANGED=" + " ".join(changed) + "\n"
+    if cfg["PENDING_CONFIG"] != "ignore" and live and v.persistent(vm):
+        try:
+            diff = pending_config(live, v.xml(vm, inactive=True))
             det["checks"].append("config")
         except (Error, ET.ParseError, subprocess.TimeoutExpired):
             diff = []
