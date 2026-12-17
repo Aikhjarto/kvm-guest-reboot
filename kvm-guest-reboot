@@ -76,7 +76,7 @@ import time
 import xml.etree.ElementTree as ET
 
 NAME = "kvm-guest-reboot"
-VERSION = "0.1.4"
+VERSION = "0.2.0"
 CONFIG_FILE = f"/etc/{NAME}.conf"
 LOCK_FILE = f"/run/{NAME}.lock"
 LOG_BASE = f"/var/log/{NAME}"
