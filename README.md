@@ -236,7 +236,17 @@ python3 -m unittest discover -s tests -v
 ```
 
 tests the decisions, the hooks, the reboot and restart sequence with a fake
-`virsh`, the bash completion, and runs `guest-detect.sh` on the build host.
+`virsh`, the host checks (QEMU, firmware, definition, libvirt daemons) with a
+fake `/proc`, cgroup tree and domain XML, the bash completion, and runs
+`guest-detect.sh` on the build host, also with a fake root filesystem for the
+kernel and `/boot` checks (`KGR_TEST_ROOT`, `KGR_TEST_KERNEL`).
+
+Live tests on a real KVM host (as root; they change nothing: no hooks, no
+reboot, no restart) run every check on every running VM:
+
+```sh
+KGR_LIVE=1 python3 -m unittest discover -s tests -p 'test_live.py' -v
+```
 
 ## License
 

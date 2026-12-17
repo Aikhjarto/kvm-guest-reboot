@@ -31,6 +31,10 @@ export LC_ALL
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
+# Tests only (tests/test_kvm_guest_reboot.py): a fake root for the kernel and
+# /boot checks and a fake running kernel version. Unset in the guests.
+R=${KGR_TEST_ROOT:-}
+
 reboot=0
 reasons=""
 checks=""
@@ -71,9 +75,9 @@ if command -v needs-restarting >/dev/null 2>&1 && ! command -v zypper >/dev/null
 fi
 
 # any distribution: the running kernel's modules are gone (kernel replaced)
-kver=$(uname -r)
+kver=${KGR_TEST_KERNEL:-$(uname -r)}
 checks="$checks modules"
-if [ ! -d "/lib/modules/$kver" ] && [ ! -d "/usr/lib/modules/$kver" ]; then
+if [ ! -d "$R/lib/modules/$kver" ] && [ ! -d "$R/usr/lib/modules/$kver" ]; then
     add_reason "modules of the running kernel $kver were removed"
 fi
 
@@ -81,7 +85,7 @@ fi
 # point /vmlinuz (Debian) or /boot/vmlinuz (openSUSE: .../modules/<version>/vmlinuz)
 # at the kernel the next boot uses; plain Debian has no /run/reboot-required for a
 # kernel update unless unattended-upgrades or needrestart is installed.
-for l in /boot/vmlinuz /vmlinuz; do
+for l in "$R/boot/vmlinuz" "$R/vmlinuz"; do
     [ -L "$l" ] || continue
     t=$(readlink -f "$l")
     [ -f "$t" ] || break
@@ -103,11 +107,11 @@ done
 # reports packages that were not fully installed or configured.
 bver=${dver:-$kver}
 initrd=""
-for f in "/boot/initrd.img-$bver" "/boot/initrd-$bver" "/boot/initramfs-$bver.img"; do
+for f in "$R/boot/initrd.img-$bver" "$R/boot/initrd-$bver" "$R/boot/initramfs-$bver.img"; do
     if [ -e "$f" ]; then initrd=$f; break; fi
 done
 uses_initrd=0
-for f in /boot/initrd* /boot/initramfs*; do
+for f in "$R"/boot/initrd* "$R"/boot/initramfs*; do
     if [ -e "$f" ]; then uses_initrd=1; break; fi
 done
 if [ $uses_initrd -eq 1 ]; then
@@ -115,15 +119,15 @@ if [ $uses_initrd -eq 1 ]; then
     if [ -z "$initrd" ]; then
         add_blocker "no initramfs for kernel $bver in /boot"
     elif [ ! -s "$initrd" ]; then
-        add_blocker "initramfs $initrd is empty"
+        add_blocker "initramfs ${initrd#"$R"} is empty"
     fi
     # a new initramfs may have been cut off on a full /boot
-    bfree=$(df -Pk /boot 2>/dev/null | awk 'NR == 2 {print $4}')
+    bfree=$(df -Pk "$R/boot" 2>/dev/null | awk 'NR == 2 {print $4}')
     if [ -n "$bfree" ] && [ "$bfree" -lt 16384 ]; then
         add_blocker "/boot has less than 16 MiB free (${bfree} KiB)"
     fi
 fi
-if [ ! -d "/lib/modules/$bver" ] && [ ! -d "/usr/lib/modules/$bver" ]; then
+if [ ! -d "$R/lib/modules/$bver" ] && [ ! -d "$R/usr/lib/modules/$bver" ]; then
     add_blocker "no modules for kernel $bver"
 fi
 if command -v dpkg >/dev/null 2>&1; then

@@ -249,6 +249,82 @@ class FailedUnits(unittest.TestCase):
                          "system degraded, new failed units: new.service")
 
 
+class DetectKernelAndBoot(unittest.TestCase):
+    """guest-detect.sh with a fake root (KGR_TEST_ROOT) and running kernel (KGR_TEST_KERNEL)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+
+    def file(self, path, text="x"):
+        p = os.path.join(self.root, path)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+
+    def link(self, path, target):
+        p = os.path.join(self.root, path)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        os.symlink(target, p)
+
+    def debian(self, running="6.1.1", default="6.1.2"):
+        for v in ("6.1.1", "6.1.2"):
+            self.file(f"boot/vmlinuz-{v}")
+            self.file(f"boot/initrd.img-{v}")
+            os.makedirs(os.path.join(self.root, "lib/modules", v))
+        self.link("vmlinuz", f"boot/vmlinuz-{default}")
+        return running
+
+    def opensuse(self, v="6.12.0-1-default"):
+        self.file(f"usr/lib/modules/{v}/vmlinuz")
+        self.link(f"boot/vmlinuz-{v}", f"../usr/lib/modules/{v}/vmlinuz")
+        self.link("boot/vmlinuz", f"vmlinuz-{v}")
+        self.file(f"boot/initrd-{v}")
+        return v
+
+    def run_detect(self, kernel):
+        env = dict(os.environ, KGR_TEST_ROOT=self.root, KGR_TEST_KERNEL=kernel)
+        out = subprocess.run(["sh", DETECT], capture_output=True, text=True, timeout=120, env=env).stdout
+        d = kgr.parse_detect(out)
+        return [r for r in d["reasons"] if "kernel" in r], d["blockers"]
+
+    def test_debian_new_kernel(self):
+        reasons, blockers = self.run_detect(self.debian())
+        self.assertEqual(reasons, ["default kernel 6.1.2 is not the running kernel 6.1.1"])
+        self.assertEqual(blockers, [])
+
+    def test_debian_current(self):
+        reasons, blockers = self.run_detect(self.debian(running="6.1.2"))
+        self.assertEqual((reasons, blockers), ([], []))
+
+    def test_missing_initramfs(self):
+        kernel = self.debian()
+        os.unlink(os.path.join(self.root, "boot/initrd.img-6.1.2"))
+        _, blockers = self.run_detect(kernel)
+        self.assertEqual(blockers, ["no initramfs for kernel 6.1.2 in /boot"])
+
+    def test_empty_initramfs_and_missing_modules(self):
+        kernel = self.debian()
+        self.file("boot/initrd.img-6.1.2", "")
+        os.rmdir(os.path.join(self.root, "lib/modules/6.1.2"))
+        _, blockers = self.run_detect(kernel)
+        self.assertEqual(blockers, ["initramfs /boot/initrd.img-6.1.2 is empty", "no modules for kernel 6.1.2"])
+
+    def test_opensuse_layout(self):
+        v = self.opensuse()
+        self.assertEqual(self.run_detect(v), ([], []))
+        os.makedirs(os.path.join(self.root, "usr/lib/modules/6.12.0-0-default"))
+        reasons, _ = self.run_detect("6.12.0-0-default")
+        self.assertEqual(reasons, ["default kernel 6.12.0-1-default is not the running kernel 6.12.0-0-default"])
+
+    def test_no_initramfs_used(self):
+        # e.g. Home Assistant OS: no initramfs files at all, no blocker
+        self.file("boot/bzImage")
+        os.makedirs(os.path.join(self.root, "lib/modules/6.6.0"))
+        self.assertEqual(self.run_detect("6.6.0"), ([], []))
+
+
 class HostQemu(unittest.TestCase):
     """host_replaced() against a fake /run/libvirt/qemu, /proc and cgroup tree."""
 
