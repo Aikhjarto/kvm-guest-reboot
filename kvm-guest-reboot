@@ -19,7 +19,8 @@
 # On the host: the VM's QEMU process uses replaced files (HOST_QEMU) or the stored
 # definition differs from the running one (PENDING_CONFIG) -> cold restart.
 # No reboot if the VM may not boot afterwards (BOOT_CHECK: initramfs, modules,
-# /boot full, dpkg --audit).
+# /boot full, dpkg --audit). Failed units are compared before and after: only
+# new ones count as a failure.
 # A reboot wins; dbus (REBOOT_INSTEAD) needs a reboot, consoles and user
 # managers (NEVER_RESTART) are never restarted. A VM in which kvm-guest-update,
 # apt, dpkg or zypper is running counts as busy.
@@ -420,7 +421,31 @@ def interrupted(signum, frame):
     sys.exit(130)
 
 
-def wait_booted(v, vm, cfg, log):
+def failed_units(v, vm, cfg):
+    """The VM's failed systemd units (a set), None if they cannot be read."""
+    try:
+        code, out, _ = v.guest_exec(vm, ["systemctl", "--failed", "--no-legend", "--plain"],
+                                    timeout=cfg_int(cfg, "EXEC_TIMEOUT"))
+    except (Error, subprocess.TimeoutExpired):
+        return None
+    if code != 0:
+        return None
+    return {line.split()[0] for line in out.splitlines() if line.strip()}
+
+
+def new_failures(v, vm, cfg, before, log):
+    """Units failed now that were not failed before the action ('' if none)."""
+    after = failed_units(v, vm, cfg)
+    if after is None:
+        return ""
+    old = sorted(after & before) if before is not None else []
+    new = sorted(after - before) if before is not None else sorted(after)
+    if old:
+        log("failed already before: " + " ".join(old))
+    return ("new failed units: " + " ".join(new)) if new else ""
+
+
+def wait_booted(v, vm, cfg, log, before=None):
     boot_timeout = cfg_int(cfg, "BOOT_TIMEOUT")
     start = time.monotonic()
     if not wait_until(lambda: v.agent_ping(vm), boot_timeout, 3):
@@ -433,12 +458,13 @@ def wait_booted(v, vm, cfg, log):
     log(f"up after {int(time.monotonic() - start)} s, system {state}")
     if state == "running":
         return None
-    code, failed, _ = v.guest_exec(vm, ["systemctl", "--failed", "--no-legend", "--plain"])
-    units = " ".join(line.split()[0] for line in failed.splitlines() if line.strip())
-    return f"system {state}" + (f", failed units: {units}" if units else "")
+    new = new_failures(v, vm, cfg, before, log)
+    if state == "degraded" and not new:
+        return None     # only units that were failed before the reboot already
+    return f"system {state}" + (f", {new}" if new else "")
 
 
-def do_reboot(v, vm, cfg, log, cold=False):
+def do_reboot(v, vm, cfg, log, cold=False, before=None):
     """cold=True: a new QEMU process is needed (HOST_QEMU), REBOOT_MODE=warm is not enough."""
     mode = "cold" if cold else cfg["REBOOT_MODE"]
     if mode == "cold" and not v.persistent(vm):
@@ -470,7 +496,7 @@ def do_reboot(v, vm, cfg, log, cold=False):
                 log("starting the VM again")
                 v.run("start", vm, check=False)
             Run.stopped_vm = None
-    return wait_booted(v, vm, cfg, log)
+    return wait_booted(v, vm, cfg, log, before)
 
 
 def do_restart(v, vm, units, cfg, log):
@@ -700,6 +726,9 @@ def handle(v, g, cfg, script, args, log):
     if args.check_only:
         g.status, g.result = "done", f"would {describe(action, items)}, hook: {why or 'ok'}"
         return
+    before = failed_units(v, vm, cfg)
+    if before:
+        log("failed before: " + " ".join(sorted(before)))
     if hook:
         code, out = run_hook(cfg, hook, vm, "pre", action, items, False)
         log(f"hook {os.path.basename(hook)} pre: exit code {code}{': ' + out if out else ''}")
@@ -707,9 +736,11 @@ def handle(v, g, cfg, script, args, log):
             g.status, g.result = "refused", f"{describe(action, items)}, SKIPPED: the pre hook failed: {out}"
             return
     if action == "reboot":
-        problem = do_reboot(v, vm, cfg, log, cold=det["cold"])
+        problem = do_reboot(v, vm, cfg, log, cold=det["cold"], before=before)
     else:
         problem = do_restart(v, vm, items, cfg, log)
+        new = new_failures(v, vm, cfg, before, log)
+        problem = "; ".join(x for x in (problem, new) if x) or None
     post = ""
     if hook:
         code, out = run_hook(cfg, hook, vm, "post", action, items, False)

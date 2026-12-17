@@ -65,7 +65,10 @@ that does not shut down within 5 minutes is left running and reported; one
 that was shut down is always started again, also when the script is
 interrupted. After the start, kvm-guest-reboot waits for the guest agent and
 for `systemctl is-system-running --wait`, and checks the VM again: if it
-still needs the same, the VM is reported as failed.
+still needs the same, the VM is reported as failed. The failed units are
+read before the reboot or restart and compared afterwards: only units that
+failed because of it count (a VM that was already degraded with the same
+failed units is not reported as failed).
 
 VMs are handled one after the other. Failures and VMs without a hook are
 logged with priority `err`, so that a log monitor can report them right away.

@@ -71,6 +71,9 @@ class FakeVirsh:
             return 0, self.outputs.pop(0), ""
         if "is-system-running" in " ".join(argv):
             return 0, "running\n", ""
+        if argv[:2] == ["systemctl", "--failed"]:
+            failed = getattr(self, "failed", [])
+            return 0, "".join(u + " loaded failed failed x\n" for u in (failed.pop(0) if failed else [])), ""
         if argv[:2] == ["systemctl", "is-active"]:
             n = len([a for a in argv[2:] if a != "--"])
             return 0, "active\n" * n, ""
@@ -206,6 +209,43 @@ class BootCheck(unittest.TestCase):
         self.assertEqual(g.status, "refused")
         self.assertIn("dpkg --audit", g.result)
         self.assertNotIn(("shutdown", "g1"), v.calls)
+
+
+class FailedUnits(unittest.TestCase):
+    def setUp(self):
+        self.cfg = dict(kgr.DEFAULTS, MISSING_HOOK="allow")
+
+    def test_restart_new_failure(self):
+        v = FakeVirsh([detect_text(False, [], ["nginx.service"]), detect_text()])
+        v.failed = [["old.service"], ["old.service", "nginx.service"]]
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "script", args(), LOG)
+        self.assertEqual(g.status, "failed")
+        self.assertIn("new failed units: nginx.service", g.result)
+        self.assertNotIn("old.service", g.result)
+
+    def test_restart_old_failure_only(self):
+        v = FakeVirsh([detect_text(False, [], ["nginx.service"]), detect_text()])
+        v.failed = [["old.service"], ["old.service"]]
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "script", args(), LOG)
+        self.assertEqual(g.status, "done", g.result)
+
+    def test_degraded_after_reboot(self):
+        class V(FakeVirsh):
+            def guest_exec(self, dom, argv, stdin=None, timeout=120):
+                if "is-system-running" in " ".join(argv):
+                    self.calls.append(("exec",) + tuple(argv))
+                    return 1, "degraded\n", ""
+                return super().guest_exec(dom, argv, stdin, timeout)
+        cfg = dict(self.cfg, SHUTDOWN_TIMEOUT="5", BOOT_TIMEOUT="5")
+        v = V([])
+        v.failed = [["old.service"]]
+        self.assertIsNone(kgr.do_reboot(v, "g1", cfg, LOG, before={"old.service"}))
+        v = V([])
+        v.failed = [["old.service", "new.service"]]
+        self.assertEqual(kgr.do_reboot(v, "g1", cfg, LOG, before={"old.service"}),
+                         "system degraded, new failed units: new.service")
 
 
 class HostQemu(unittest.TestCase):
