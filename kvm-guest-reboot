@@ -173,14 +173,24 @@ def cfg_int(cfg, key):
 # --- libvirt and the guest agent -------------------------------------------------
 
 class Virsh:
-    """Thin wrapper around the virsh command line (no python libvirt needed)."""
+    """Thin wrapper around the virsh command line (no python libvirt needed).
+
+    virsh translates its messages (e.g. "laufend" instead of "running" under a German
+    locale), so every call runs with LC_ALL=C, and the state is read from the numeric,
+    untranslated `virsh domstats --state` instead of parsing text.
+    """
+
+    # virDomainState numbers (libvirt) -> the words of `virsh domstate` under LC_ALL=C
+    STATES = {0: "no state", 1: "running", 2: "idle", 3: "paused", 4: "in shutdown",
+              5: "shut off", 6: "crashed", 7: "pmsuspended"}
 
     def __init__(self, cmd="virsh"):
         self.cmd = [cmd]
+        self.env = dict(os.environ, LC_ALL="C")
 
     def run(self, *args, check=True, timeout=60):
         p = subprocess.run(self.cmd + list(args), capture_output=True, text=True,
-                           timeout=timeout)
+                           timeout=timeout, env=self.env)
         if check and p.returncode != 0:
             raise Error(f"virsh {' '.join(args)}: {p.stderr.strip() or p.stdout.strip()}")
         return p
@@ -190,14 +200,17 @@ class Virsh:
         return [d for d in out.split() if d]
 
     def state(self, vm):
-        p = self.run("domstate", vm, check=False)
-        return p.stdout.strip() if p.returncode == 0 else "unknown"
+        p = self.run("domstats", "--state", vm, check=False)
+        if p.returncode == 0:
+            for line in p.stdout.splitlines():
+                key, _, value = line.strip().partition("=")
+                if key == "state.state" and value.isdigit():
+                    return self.STATES.get(int(value), "unknown")
+        return "unknown"
 
     def persistent(self, vm):
-        for line in self.run("dominfo", vm).stdout.splitlines():
-            if line.startswith("Persistent:"):
-                return line.split(":", 1)[1].strip() == "yes"
-        return False
+        out = self.run("list", "--all", "--name", "--persistent").stdout
+        return vm in out.split()
 
     def agent(self, vm, command, timeout=10):
         p = self.run("qemu-agent-command", vm, "--timeout", str(timeout),

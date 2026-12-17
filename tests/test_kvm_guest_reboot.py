@@ -80,6 +80,46 @@ def args(**kw):
     return types.SimpleNamespace(**d)
 
 
+class VirshWrapper(unittest.TestCase):
+    """The real Virsh class against a fake subprocess.run (virsh output as under LC_ALL=C)."""
+
+    def make(self, outputs):
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append((argv, kw.get("env") or {}))
+            rc, out = outputs.get(tuple(argv[1:]), (1, ""))
+            return subprocess.CompletedProcess(argv, rc, out, "")
+
+        orig = kgr.subprocess.run
+        kgr.subprocess.run = fake_run
+        self.addCleanup(setattr, kgr.subprocess, "run", orig)
+        return kgr.Virsh(), calls
+
+    def test_locale_forced(self):
+        v, calls = self.make({("list", "--name", "--state-running"): (0, "a\nb\n\n")})
+        os.environ["LC_ALL"] = "de_DE.UTF-8"
+        self.addCleanup(os.environ.pop, "LC_ALL")
+        v = kgr.Virsh()
+        self.assertEqual(v.running(), ["a", "b"])
+        self.assertEqual(calls[0][1].get("LC_ALL"), "C")
+
+    def test_state_numeric(self):
+        out = {("domstats", "--state", "vm%d" % n): (0, "Domain: 'vm%d'\n  state.state=%d\n  state.reason=1\n\n" % (n, n))
+               for n in range(9)}
+        v, _ = self.make(out)
+        self.assertEqual(v.state("vm1"), "running")
+        self.assertEqual(v.state("vm5"), "shut off")
+        self.assertEqual(v.state("vm3"), "paused")
+        self.assertEqual(v.state("vm8"), "unknown")
+        self.assertEqual(v.state("missing"), "unknown")
+
+    def test_persistent(self):
+        v, _ = self.make({("list", "--all", "--name", "--persistent"): (0, "vm1\nvm10\n\n")})
+        self.assertTrue(v.persistent("vm1"))
+        self.assertFalse(v.persistent("vm"))
+
+
 class ParseAndPlan(unittest.TestCase):
     def setUp(self):
         self.cfg = dict(kgr.DEFAULTS)
