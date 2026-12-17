@@ -8,6 +8,9 @@
 # Output, one KEY=VALUE per line:
 #   REBOOT=0|1
 #   REBOOT_REASON=<text>          (only if REBOOT=1; may repeat)
+#   REBOOT_BLOCKER=<text>         (the VM may not boot after a reboot: initramfs or
+#                                  modules of the default kernel missing, /boot
+#                                  full, dpkg --audit; may repeat)
 #   REBOOT_CHECKS=<check> ...     (the reboot checks that apply in this guest:
 #                                  reboot-required needrestart zypper
 #                                  needs-restarting vmlinuz modules; informational)
@@ -31,6 +34,9 @@ export PATH
 reboot=0
 reasons=""
 checks=""
+blockers=""
+add_blocker() { blockers="$blockers
+REBOOT_BLOCKER=$1"; }
 add_reason() { reboot=1; reasons="$reasons
 REBOOT_REASON=$1"; }
 
@@ -90,6 +96,40 @@ for l in /boot/vmlinuz /vmlinuz; do
     fi
     break
 done
+
+# --- before a reboot: can the VM boot? -------------------------------------------
+# The kernel the next boot uses (default kernel, else the running one) needs its
+# initramfs and modules; a full /boot may have truncated a new initramfs; dpkg
+# reports packages that were not fully installed or configured.
+bver=${dver:-$kver}
+initrd=""
+for f in "/boot/initrd.img-$bver" "/boot/initrd-$bver" "/boot/initramfs-$bver.img"; do
+    if [ -e "$f" ]; then initrd=$f; break; fi
+done
+uses_initrd=0
+for f in /boot/initrd* /boot/initramfs*; do
+    if [ -e "$f" ]; then uses_initrd=1; break; fi
+done
+if [ $uses_initrd -eq 1 ]; then
+    # only where initramfs files are used at all (not e.g. Home Assistant OS)
+    if [ -z "$initrd" ]; then
+        add_blocker "no initramfs for kernel $bver in /boot"
+    elif [ ! -s "$initrd" ]; then
+        add_blocker "initramfs $initrd is empty"
+    fi
+    # a new initramfs may have been cut off on a full /boot
+    bfree=$(df -Pk /boot 2>/dev/null | awk 'NR == 2 {print $4}')
+    if [ -n "$bfree" ] && [ "$bfree" -lt 16384 ]; then
+        add_blocker "/boot has less than 16 MiB free (${bfree} KiB)"
+    fi
+fi
+if [ ! -d "/lib/modules/$bver" ] && [ ! -d "/usr/lib/modules/$bver" ]; then
+    add_blocker "no modules for kernel $bver"
+fi
+if command -v dpkg >/dev/null 2>&1; then
+    audit=$(dpkg --audit 2>/dev/null | sed '/^$/d' | head -n 3 | tr '\n' ' ' | sed 's/ *$//')
+    [ -n "$audit" ] && add_blocker "dpkg --audit: $audit"
+fi
 
 # --- services -----------------------------------------------------------------
 
@@ -183,6 +223,7 @@ fi
 
 echo "REBOOT=$reboot"
 [ -n "$reasons" ] && printf '%s\n' "$reasons" | sed '/^$/d'
+[ -n "$blockers" ] && printf '%s\n' "$blockers" | sed '/^$/d'
 echo "REBOOT_CHECKS=${checks# }"
 echo "SERVICES=$services"
 echo "SERVICES_SOURCE=$source"

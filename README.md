@@ -39,6 +39,11 @@ the VM.
   model libvirt expands from `host-model`) are ignored. A device that was only
   added to the running VM (`--live`) counts too: the restart removes it.
   `PENDING_CONFIG=ignore` turns this check off.
+- **No reboot** when the VM may not boot afterwards: the initramfs of the
+  kernel the next boot uses is missing or empty, its modules are missing,
+  `/boot` has less than 16 MiB free (a new initramfs may be cut off), or
+  `dpkg --audit` reports packages that were not fully installed. The VM is
+  reported as refused (also with `-f`); `BOOT_CHECK=ignore` turns this off.
 - `needrestart` and `unattended-upgrades` are not needed in the VMs: the kernel
   check and the `/proc/*/maps` scan work without them. If they are installed,
   their results are used in addition. `-l` shows which checks a VM offers.
@@ -185,7 +190,7 @@ some_check_in_python | $KVM_GUEST_REBOOT_EXEC -i "$KVM_GUEST_REBOOT_VM" -- pytho
 comments; every setting is optional. The installed file lists all settings
 with their defaults: which VMs (`VMS`, `EXCLUDE`), `HOOK_DIR`,
 `MISSING_HOOK` (`skip` or `allow`), `ACTIONS` (e.g. only `restart`),
-`REBOOT_MODE`, `HOST_QEMU`, `PENDING_CONFIG`, `SHUTDOWN_TIMEOUT`, `FORCE_OFF`, `BOOT_TIMEOUT`,
+`REBOOT_MODE`, `HOST_QEMU`, `PENDING_CONFIG`, `BOOT_CHECK`, `SHUTDOWN_TIMEOUT`, `FORCE_OFF`, `BOOT_TIMEOUT`,
 `RETRY_INTERVAL`, `RETRY_DEADLINE`, `HOOK_TIMEOUT`, `EXEC_TIMEOUT`,
 `REBOOT_INSTEAD`, `NEVER_RESTART`, `RESTART_LAST`.
 

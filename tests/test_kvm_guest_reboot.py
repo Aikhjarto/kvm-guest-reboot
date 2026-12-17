@@ -188,6 +188,26 @@ class Checks(unittest.TestCase):
         self.assertEqual(kgr.checks_text(d), "reboot: ?; services: ?")
 
 
+class BootCheck(unittest.TestCase):
+    def setUp(self):
+        self.cfg = dict(kgr.DEFAULTS)
+
+    def test_blocker_refuses_reboot(self):
+        d = kgr.parse_detect(detect_text(True, ["x"]) + "REBOOT_BLOCKER=no initramfs for kernel 6.1 in /boot\n")
+        self.assertEqual(d["blockers"], ["no initramfs for kernel 6.1 in /boot"])
+        self.assertIn("no initramfs", kgr.boot_blockers("reboot", d, self.cfg))
+        self.assertEqual(kgr.boot_blockers("restart", d, self.cfg), "")
+        self.assertEqual(kgr.boot_blockers("reboot", d, dict(self.cfg, BOOT_CHECK="ignore")), "")
+
+    def test_handle_refuses(self):
+        v = FakeVirsh([detect_text(True, ["kernel"]) + "REBOOT_BLOCKER=dpkg --audit: broken\n"])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, dict(self.cfg, MISSING_HOOK="allow"), "script", args(), LOG)
+        self.assertEqual(g.status, "refused")
+        self.assertIn("dpkg --audit", g.result)
+        self.assertNotIn(("shutdown", "g1"), v.calls)
+
+
 class HostQemu(unittest.TestCase):
     """host_replaced() against a fake /run/libvirt/qemu, /proc and cgroup tree."""
 
