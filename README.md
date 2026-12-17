@@ -50,6 +50,11 @@ the VM.
   `/boot` has less than 16 MiB free (a new initramfs may be cut off), or
   `dpkg --audit` reports packages that were not fully installed. The VM is
   reported as refused (also with `-f`); `BOOT_CHECK=ignore` turns this off.
+- **Host services, information only:** libvirt daemons on the host
+  (`virtqemud`, `virtlogd`, `virtnetworkd` with its dnsmasq, ...) that use
+  replaced files are listed after `-l` and in the summary of a run, with the
+  command to restart them (`reload` for virtlogd and virtlockd). The VMs keep
+  running when they are restarted; kvm-guest-reboot does not do it itself.
 - `needrestart` and `unattended-upgrades` are not needed in the VMs: the kernel
   check and the `/proc/*/maps` scan work without them. If they are installed,
   their results are used in addition. `-l` shows which checks a VM offers.
@@ -132,7 +137,7 @@ kvm-guest-reboot -x [-i] [-t SECONDS] VM -- COMMAND [ARG ...]
 | `-f` | Force: do not ask the hooks, and run no `pre`/`post` hooks. Not together with `-n`. |
 | `-w` | Do not wait for busy VMs: no retries. |
 | `-o OS` | Only VMs with these operating systems, as reported by the guest agent (`ID` from os-release). Several separated by commas, or `-o` given more than once. |
-| `-l` | List the running VMs, their operating systems, their hooks and what they need (no hooks are run), then exit. In brackets: the reboot checks the VM offers (`reboot-required` only when unattended-upgrades or update-notifier-common creates the file, `needrestart`, `zypper`, `needs-restarting`, `vmlinuz`, `modules`) and where the service list comes from (`needrestart`, `zypper`, `needs-restarting` or `maps`). |
+| `-l` | List the running VMs, their operating systems, their hooks and what they need (no hooks are run), then exit. In brackets: the reboot checks the VM offers (`reboot-required` only when unattended-upgrades or update-notifier-common creates the file, `needrestart`, `zypper`, `needs-restarting`, `vmlinuz`, `modules`, and on the host `host-qemu`, `firmware`, `config`) and where the service list comes from (`needrestart`, `zypper`, `needs-restarting` or `maps`). |
 | `-x VM -- COMMAND` | Run COMMAND in the VM through the guest agent, for hooks: exit code, stdout and stderr are passed through. `-i` passes stdin to the command, `-t` sets the timeout (120 s). |
 | `-c FILE` | Configuration file, default `/etc/kvm-guest-reboot.conf`. |
 | `VM ...` | Only these VMs, by their name in `virsh list`. Default: `VMS` from the configuration, else every running VM, without `EXCLUDE`. |

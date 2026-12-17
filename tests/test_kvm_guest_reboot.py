@@ -406,6 +406,42 @@ class HostFirmware(unittest.TestCase):
         self.assertIsNone(kgr.firmware_changed("unknown", domain_xml(live=True)))
 
 
+class HostServices(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.proc = os.path.join(self.tmp.name, "proc")
+        for pid, comm, cg, maps in [
+            (10, "virtqemud", "/system.slice/virtqemud.service", ["/usr/lib64/libvirt.so.0 (deleted)"]),
+            (11, "virtiofsd", "/system.slice/virtqemud.service", ["/usr/libexec/virtiofsd (deleted)"]),
+            (12, "dnsmasq", "/system.slice/virtnetworkd.service", ["/usr/sbin/dnsmasq (deleted)"]),
+            (13, "virtlogd", "/system.slice/virtlogd.service", ["/usr/lib64/libc.so.6 (deleted)",
+                                                                 "/memfd:x (deleted)"]),
+            (14, "sshd", "/system.slice/sshd.service", ["/usr/lib64/libc.so.6 (deleted)"]),
+            (15, "virtstoraged", "/system.slice/virtstoraged.service", ["/usr/lib64/libvirt.so.0"]),
+        ]:
+            d = os.path.join(self.proc, str(pid))
+            os.makedirs(d)
+            for name, text in (("comm", comm + "\n"), ("cgroup", f"0::{cg}\n"),
+                               ("maps", "".join(f"7f00-7f01 r-xp 0 00:1f 1 {m}\n" for m in maps))):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            os.symlink("/usr/sbin/" + comm, os.path.join(d, "exe"))
+        self.addCleanup(setattr, kgr, "PROC", kgr.PROC)
+        kgr.PROC = self.proc
+
+    def test_services(self):
+        self.assertEqual(kgr.host_services(), {"virtlogd.service": ["libc.so.6"],
+                                               "virtnetworkd.service": ["dnsmasq"],
+                                               "virtqemud.service": ["libvirt.so.0"]})
+
+    def test_text(self):
+        text = "\n".join(kgr.host_services_text())
+        self.assertIn("systemctl reload virtlogd.service", text)
+        self.assertIn("systemctl restart virtqemud.service", text)
+        self.assertNotIn("sshd", text)
+
+
 class Config(unittest.TestCase):
     def write(self, text):
         f = tempfile.NamedTemporaryFile("w", delete=False, suffix=".conf")

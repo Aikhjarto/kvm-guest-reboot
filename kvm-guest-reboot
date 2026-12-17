@@ -21,7 +21,8 @@
 # replaced after its start (HOST_FIRMWARE) -> cold restart.
 # No reboot if the VM may not boot afterwards (BOOT_CHECK: initramfs, modules,
 # /boot full, dpkg --audit). Failed units are compared before and after: only
-# new ones count as a failure.
+# new ones count as a failure. libvirt daemons on the host that use replaced
+# files are reported (not restarted).
 # A reboot wins; dbus (REBOOT_INSTEAD) needs a reboot, consoles and user
 # managers (NEVER_RESTART) are never restarted. A VM in which kvm-guest-update,
 # apt, dpkg or zypper is running counts as busy.
@@ -93,6 +94,10 @@ FIRMWARE_DIRS = ["/usr/share/qemu", "/usr/share/seabios", "/usr/lib/ipxe/qemu"]
 VGA_ROMS = {"virtio": "vgabios-virtio.bin", "vga": "vgabios-stdvga.bin", "qxl": "vgabios-qxl.bin",
             "cirrus": "vgabios-cirrus.bin", "bochs": "vgabios-bochs-display.bin",
             "ramfb": "vgabios-ramfb.bin", "vmvga": "vgabios-vmware.bin"}
+# libvirt daemons on the host (system services); their child processes such as
+# dnsmasq (virtnetworkd) count for the service, virtiofsd belongs to its VM
+LIBVIRT_UNIT_RE = re.compile(r"^0::/system\.slice/(libvirtd|virt[a-z]+d)\.service(/.*)?$")
+RELOAD_UNITS = ("virtlogd.service", "virtlockd.service")    # re-exec on reload, keep their files open
 REPLACED_RE = re.compile(r"^/(usr/)?(lib|lib32|lib64|libexec|bin|sbin)/\S* \(deleted\)$")
 
 DEFAULTS = {
@@ -876,6 +881,51 @@ def boot_blockers(action, det, cfg):
     return "the VM may not boot: " + "; ".join(det["blockers"])
 
 
+def host_services():
+    """{unit: [replaced files]} of the libvirt daemons on the host whose processes
+    use replaced program files or libraries. Information only: the VMs keep
+    running when these services are restarted."""
+    out = {}
+    try:
+        pids = [d for d in os.listdir(PROC) if d.isdigit()]
+    except OSError:
+        return out
+    for pid in pids:
+        d = os.path.join(PROC, pid)
+        try:
+            with open(os.path.join(d, "cgroup")) as f:
+                m = next((LIBVIRT_UNIT_RE.match(l.strip()) for l in f if l.startswith("0::")), None)
+            if not m:
+                continue
+            with open(os.path.join(d, "comm")) as f:
+                if f.read().strip() == "virtiofsd":
+                    continue
+            files = set()
+            exe = os.readlink(os.path.join(d, "exe"))
+            if exe.endswith(" (deleted)"):
+                files.add(os.path.basename(exe[:-len(" (deleted)")]))
+            with open(os.path.join(d, "maps")) as f:
+                for line in f:
+                    parts = line.rstrip("\n").split(None, 5)
+                    if len(parts) == 6 and REPLACED_RE.match(parts[5]):
+                        files.add(os.path.basename(parts[5][:-len(" (deleted)")]))
+        except OSError:
+            continue
+        if files:
+            out.setdefault(m.group(1) + ".service", set()).update(files)
+    return {u: sorted(f) for u, f in sorted(out.items())}
+
+
+def host_services_text():
+    """Lines about libvirt daemons to restart on the host ([] if none)."""
+    lines = []
+    for unit, files in host_services().items():
+        how = "reload" if unit in RELOAD_UNITS else "restart"
+        lines.append(f"host: {unit} uses replaced files ({' '.join(files)}): "
+                     f"systemctl {how} {unit} (the VMs keep running)")
+    return lines
+
+
 def checks_text(det):
     """Which checks the guest offers, e.g. "reboot: modules,vmlinuz; services: maps"."""
     return (f"reboot: {','.join(det['checks']) or '?'}; "
@@ -905,6 +955,8 @@ def cmd_list(v, cfg, args):
             except (Error, subprocess.TimeoutExpired) as e:
                 need = f"ERROR: {e}"
         print(f"{n:<24} {os_id or '-':<16} {hook:<6} {need}")
+    for line in host_services_text():
+        print(line)
     return 0
 
 
@@ -970,6 +1022,9 @@ def cmd_run(v, cfg, args):
         print(f"{n}: {r}")
     if ignored:
         print("not handled: " + ", ".join(ignored))
+    for line in host_services_text():
+        print(line)
+        syslog_msg(line)
     syslog_msg("done: " + "; ".join(f"{n}: {r}" for n, r in summary.items()))
     if not args.check_only:
         for g in vms:
