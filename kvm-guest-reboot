@@ -76,7 +76,7 @@ import time
 import xml.etree.ElementTree as ET
 
 NAME = "kvm-guest-reboot"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 CONFIG_FILE = f"/etc/{NAME}.conf"
 LOCK_FILE = f"/run/{NAME}.lock"
 LOG_BASE = f"/var/log/{NAME}"
@@ -563,6 +563,24 @@ class VM:
         self.os = ""
         self.status = "pending"   # pending busy done nothing skipped refused failed
         self.result = ""
+        self.described = ""       # what the VM needs, as logged before the outcome
+
+
+def outcome(g):
+    """g.result without the description of what the VM needs, which was logged just
+    before it (the summary keeps the full text): "SKIPPED: no hook ...",
+    "would reboot, hook: ok", "rebooted, FAILED: ..."."""
+    d = g.described
+    if not d or d == "nothing to do":
+        return g.result
+    verb, _, rest = d.partition(" ")
+    for full, short in ((d, ""), (f"would {d}", f"would {verb}"), (f"{verb}ed {rest}", f"{verb}ed")):
+        if g.result == full:
+            return short or g.result
+        if g.result.startswith(full + ", "):
+            tail = g.result[len(full) + 2:]
+            return f"{short}, {tail}" if short else tail
+    return g.result
 
 
 def host_replaced(vm):
@@ -779,7 +797,8 @@ def handle(v, g, cfg, script, args, log):
     raw, det = detect(v, vm, script, cfg)
     log(raw.rstrip(), quiet=True)
     action, items = plan(det, cfg)
-    log(describe(action, items))
+    g.described = describe(action, items)
+    log(g.described)
     if action == "none":
         g.status, g.result = "nothing", "nothing to do"
         return
@@ -997,6 +1016,7 @@ def cmd_run(v, cfg, args):
                 continue
             log.vm(g.name)
             log(f"=== {g.name} ({g.os})" + (f", attempt {attempt}" if attempt > 1 else ""))
+            g.described = ""
             if v.state(g.name) != "running":
                 g.status, g.result = "skipped", "skipped, not running"
             else:
@@ -1004,7 +1024,7 @@ def cmd_run(v, cfg, args):
                     handle(v, g, cfg, script, args, log)
                 except (Error, subprocess.TimeoutExpired) as e:
                     g.status, g.result = "failed", f"FAILED: {e}"
-            log(g.result)
+            log(outcome(g))
         log.close()
         busy = [g for g in vms if g.status == "busy"]
         if not busy or time.monotonic() + interval > deadline:

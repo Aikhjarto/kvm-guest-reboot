@@ -568,6 +568,27 @@ class Handle(unittest.TestCase):
         self.assertIn("SKIPPED: no hook", g.result)
         self.assertFalse([c for c in v.calls if c[0] in ("shutdown", "reboot")])
 
+    def test_outcome_without_description(self):
+        v = FakeVirsh([detect_text(True, ["r"])])
+        g = kgr.VM("g1")
+        kgr.handle(v, g, self.cfg, "", args(), LOG)
+        self.assertTrue(g.result.startswith(g.described + ", "), g.result)
+        self.assertEqual(kgr.outcome(g), f"SKIPPED: no hook {self.dir}/g1")
+
+    def test_outcome_forms(self):
+        g = kgr.VM("g1")
+        g.described = "reboot (new kernel)"
+        for result, short in (("would reboot (new kernel), hook: ok", "would reboot, hook: ok"),
+                              ("rebooted (new kernel)", "rebooted"),
+                              ("rebooted (new kernel), FAILED: x", "rebooted, FAILED: x"),
+                              ("FAILED: timeout", "FAILED: timeout")):
+            g.result = result
+            self.assertEqual(kgr.outcome(g), short)
+        g.described, g.result = "restart 1 service(s): a.service", "restarted 1 service(s): a.service"
+        self.assertEqual(kgr.outcome(g), "restarted")
+        g.described, g.result = "", "skipped, not running"
+        self.assertEqual(kgr.outcome(g), "skipped, not running")
+
     def test_busy(self):
         self.hook(75, "building")
         v = FakeVirsh([detect_text(True, ["r"])])
