@@ -90,7 +90,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 NAME = "kvm-guest-reboot"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 CONFIG_FILE = f"/etc/{NAME}.conf"
 LOCK_FILE = f"/run/{NAME}.lock"
 LOG_BASE = f"/var/log/{NAME}"

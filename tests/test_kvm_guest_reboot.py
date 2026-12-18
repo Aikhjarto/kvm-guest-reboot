@@ -24,6 +24,22 @@ loader.exec_module(kgr)
 
 LOG = lambda *a, **k: None  # quiet
 
+# all temporary directories of this module live below one directory that is removed at the end
+_TMP = None
+
+
+def setUpModule():
+    global _TMP
+    _TMP = tempfile.TemporaryDirectory(prefix="kvm-guest-reboot-test-")
+
+
+def tearDownModule():
+    _TMP.cleanup()
+
+
+def mkdtemp():
+    return tempfile.mkdtemp(dir=_TMP.name)
+
 
 def detect_text(reboot=False, reasons=(), services=(), reexec=False, upgrading=""):
     lines = [f"REBOOT={1 if reboot else 0}"]
@@ -566,7 +582,7 @@ class Config(unittest.TestCase):
 
 class Handle(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = mkdtemp()
         self.cfg = dict(kgr.DEFAULTS, HOOK_DIR=self.dir, BOOT_TIMEOUT="5", SHUTDOWN_TIMEOUT="5")
 
     def hook(self, check_exit, text="ok", name="g1"):
@@ -793,7 +809,7 @@ web  =
 
 class BootOrderTests(unittest.TestCase):
     def order(self, text=BOOT_ORDER):
-        d = tempfile.mkdtemp()
+        d = mkdtemp()
         p = os.path.join(d, "vm-boot-order-2.conf")
         with open(p, "w") as f:
             f.write(text)
@@ -875,7 +891,7 @@ class RebootBatch(unittest.TestCase):
     def test_order_parallel_and_last(self):
         names = ["web", "x", "dns", "log", "y"]
         v = MultiVirsh(names)
-        d = tempfile.mkdtemp()
+        d = mkdtemp()
         p = os.path.join(d, "o.conf")
         with open(p, "w") as f:
             f.write(BOOT_ORDER)
@@ -942,7 +958,7 @@ class FailurePaths(unittest.TestCase):
 
     @staticmethod
     def order(text):
-        d = tempfile.mkdtemp()
+        d = mkdtemp()
         p = os.path.join(d, "o.conf")
         with open(p, "w") as f:
             f.write(text)
@@ -1031,7 +1047,7 @@ class FailurePaths(unittest.TestCase):
         self.assertEqual(gs[1].status, "done", gs[1].result)
 
     def test_transient_refused_before_the_pre_hook(self):
-        d = tempfile.mkdtemp()
+        d = mkdtemp()
         hook, log = os.path.join(d, "g1"), os.path.join(d, "trace")
         with open(hook, "w") as f:
             f.write(f'#!/bin/sh\necho "$1" >> {log}\n')
